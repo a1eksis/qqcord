@@ -1,0 +1,164 @@
+/// Voice Gateway v8. Drive poll on a separate worker while the main Gateway stays live.
+
+import std/bytes
+import std/json
+import std/os
+import std/str
+import std/time
+import std/ws
+import _gateway_ws as wss
+import _voice_join: number
+import _voice_media: Stream,new_stream,signal
+pub import _voice_rtp: SILENCE
+pub import _voice_join: Join,join
+pub import _voice_media: Error,Packet,Speaker,Event
+
+/// Each session borrows one media adapter. Use a fresh adapter per join.
+struct Session<M>:
+ _join Join
+ _socket wss.Socket
+ _control Control<M>
+
+pkg struct Control<M>:
+ stream Stream<M>
+ seq int
+ _until,_interval,_next,_pending,_code uint
+ _resuming,_closed bool
+
+_now() uint uses io: os.now_ns()/1_000_000
+
+/// Identify on the voice server. Only set stage=true for non-E2EE Stage channels.
+connect<M>(request Join,media *M,bundle str="",stage bool=false) Session<M>!Error uses alloc io net:
+ socket=request.dial(bundle,false,-1)?
+ stream=new_stream(media,request.user(),request.channel(),stage)
+ control=Control<M>{stream=stream seq=-1 _until=_now()+15000}
+ session(request,socket,control)
+
+pkg session<M>(request Join,socket wss.Socket,control Control<M>) Session<M>:
+ Session<M>{request,socket,control}
+
+/// A crashed server or abnormal WebSocket close permits a buffered resume.
+can_resume(code uint) bool: code in 1001,1005,1006,1011,1012,1013,1014,4015
+
+/// Resume an existing UDP session after network loss. An expired session needs a new join.
+Session<M>.resume(bundle str="")!Error uses alloc io net:
+ _control.stream.selected&&(!_control._closed||can_resume(_control._code)) else notready
+ socket=_join.dial(bundle,true,_control.seq)?
+ drop_val(&_socket)
+ _socket=socket
+ _control.reconnect(_now())
+
+pkg Control<M>.reconnect(now uint):
+ _closed=false
+ _resuming=true
+ _interval=0
+ _pending=0
+ _until=now+15000
+
+pkg Control<M>.tick<S>(socket *S,now uint)!Error:
+ !_closed else notready
+ if !stream.selected||_resuming||_interval==0: now<_until else timeout
+ if _interval!=0&&now>=_next:
+  _pending==0 else timeout
+  d=json.object()
+  d.add_u64("t",now)
+  d.add_i64("seq_ack",seq)
+  signal(socket,3,d.finish())?
+  _pending=now
+  _next=now+_interval
+ stream.keepalive(now)?
+
+pkg Control<M>.dispatch<S>(socket *S,kind byte,data str,now uint) ?Event!Error:
+ match kind:
+  ws.OP_CLOSE:
+   _closed=true
+   _code=if data.len>=2: bytes.read_u16_be(data,0) else: 1005
+   return Event.closed(_code)
+  ws.OP_BIN:
+   data.len>=3 else badvoice
+   seq=bytes.read_u16_be(data,0) as int
+   return stream.binary(socket,data[2],data[3..])?
+  ws.OP_TEXT:
+   json.validate(data) else badvoice
+   raw=json.obj_get(data,"seq")??"null"
+   if raw!="null":
+    n=str.parse_u64_strict(raw) !_: fail badvoice
+    n<=65535 else badvoice
+    seq=n as int
+   op=number(data,"op")?
+   d=json.obj_get(data,"d") else badvoice
+   match op:
+    8:
+     interval=number(d,"heartbeat_interval")?
+     _interval==0&&0<interval<=300000 else badvoice
+     _interval=interval
+     _next=now+interval
+    6:
+     if number(d,"t")?==_pending: _pending=0
+    9:
+     _resuming else badvoice
+     _resuming=false
+     return Event.resumed
+    _: return stream.text(socket,op,d,now)?
+  _: fail badvoice
+ none
+
+pkg Control<M>.poll<S>(socket *S,wait_ms uint) ?Event!Error:
+ now=_now()
+ tick(socket,now)?
+ wait=wait_ms
+ wait min=1000
+ if _interval!=0: wait min=_next-now
+ receiving=stream.ready&&!_resuming
+ delay=if receiving: 0 else: wait
+ if frame=socket.read(delay as int)?:
+  kind,data=frame
+  return dispatch(socket,kind,data,_now())?
+ if receiving: return stream.receive(wait)?
+ none
+
+/// Pump control frames, heartbeats, NAT keepalives and one Opus datagram. None means keep polling.
+Session<M>.poll(wait_ms uint=20) ?Event!Error uses alloc io net:
+ _control.poll(&_socket,wait_ms)?
+
+/// UDP discovery and transport negotiation completed. DAVE may still be waiting for peers.
+Session<M>.selected() bool: !_control._closed&&!_control._resuming&&_control.stream.selected
+
+/// True when the current call can send and receive Opus.
+Session<M>.ready() bool: selected()&&_control.stream.ready
+
+/// Speaking flags are microphone 1, soundshare 2 and priority 4. Use stop() to end a burst.
+Session<M>.speaking(mask uint=1)!Error uses alloc io net:
+ ready() else notready
+ _control.stream.speaking(&_socket,mask)?
+
+/// Replace Media Sink Wants. With all=false only SSRCs in except are delivered.
+Session<M>.wants(all bool,except const []uint)!Error uses alloc io net:
+ !_control._closed&&!_control._resuming else notready
+ _control.stream.wants(&_socket,all,except)?
+
+/// Send one pre-encoded packet, setting microphone mode automatically. Pace at samples/48000 s.
+Session<M>.send(opus str,samples uint=960)!Error uses alloc io net:
+ ready() else notready
+ _control.stream.send(&_socket,opus,samples)?
+
+/// Finish a burst with five paced silence packets to stop Opus interpolation.
+Session<M>.stop()!Error uses alloc io net sync:
+ if !_control.stream.active(): return
+ ready() else notready
+ for _..5:
+  time.sleep_ms(20)
+  send(SILENCE)?
+ speaking(0)?
+
+/// Gracefully close this Voice WebSocket. Also send a leave on the main Gateway.
+Session<M>.finish()!Error uses alloc io net sync:
+ defer {
+  if !_control._closed: _socket.finish()
+  _control._closed=true
+  _control._code=1000
+  _control.stream.forget()
+  drop_val(&_join)
+  _join=Join{}
+ }
+ if ready(): stop()?

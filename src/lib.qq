@@ -1,0 +1,5 @@
+/// Discord bots for qq. Pair a REST client with operation names from qqcord/routes.
+/// For streaming events import qqcord/gateway. For HTTP callbacks import qqcord/server.
+pub import rest: Client,Error,Options,Header,bot,bearer,anonymous,check,code,retry_after_ms,expect,decode
+pub import upload: File
+pub import messages: text

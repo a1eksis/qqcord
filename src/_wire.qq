@@ -1,0 +1,27 @@
+/// Borrow canonical string IDs without allocating a buffer per field.
+import snowflake
+import std/json
+import std/str
+
+pkg unquote(raw str) ?str:
+ if raw.len<2||raw[0]!='"'||raw[raw.len-1]!='"': return none
+ raw[1..raw.len-1]
+
+pkg id(value str) ?str:
+ s=unquote(value)?
+ if snowflake.valid(s): s else: none
+
+pkg field(raw str,key str="id") ?str: id(json.obj_get(raw,key)?)
+
+pkg user(raw str) ?str: field(json.obj_get(raw,"user")?)
+
+pkg number(raw,key str) ?uint:
+ v=json.obj_get(raw,key)?
+ str.parse_u64_strict(unquote(v)??v) !badint: return none
+
+test "no JSON IDs pass through a float":
+ assert(field("{\"id\":\"18446744073709551615\"}")=="18446744073709551615")
+ assert(user("{\"user\":{\"id\":\"42\"}}")=="42")
+ assert(field("{\"id\":42}")==none&&field("{\"id\":\"0\"}")==none)
+ assert(number("{\"x\":12}","x")==12&&number("{\"x\":\"33\"}","x")==33)
+ assert(number("{\"x\":\"x\"}","x")==none)

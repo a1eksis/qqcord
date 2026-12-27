@@ -1,0 +1,359 @@
+/// Pooled Discord API v10 requests. Reuse a client for one identity on one worker.
+import std/context
+import std/gzip
+import std/http
+import std/http_wire
+import std/http: TlsDialErr
+import std/http_tls
+import std/json
+import std/serde
+import std/str
+import std/time
+import std/url
+import limits
+import messages
+import route: Auth,Route
+import routes
+import upload
+
+const API="https://discord.com/api/v10"
+const USER_AGENT="DiscordBot (https://github.com/a1eksis/qqcord, 0.1.0)"
+
+type Error=TlsDialErr|badurl|badpath|badheader|badjson|badfile|auth|ratelimited|canceled|deadline
+
+struct Header: name,value str
+struct Options:
+ locale str
+ headers ?const []Header
+ ctx ?*context.Context
+ retry_5xx uint
+
+struct Client:
+ _pool http_tls.Client
+ _auth Auth
+ _token,_bundle Buf
+ limiter limits.Limiter
+ timeout_ms int
+ max_body,retries,max_wait_ms uint
+
+/// For tokenized webhooks, interaction callbacks and public endpoints.
+anonymous(bundle_path str="") Client uses alloc sync:
+ .{_pool=http_tls.client(bundle_path) _auth=Auth.anonymous _bundle=str.buf_from(bundle_path) limiter=limits.new() timeout_ms=30000 max_body=16*1024*1024 retries=2 max_wait_ms=60000}
+
+_client(token str,kind Auth,bundle str) Client!auth uses alloc io sync:
+ 0<token.len<=4096 else auth
+ for c in token: 33<=c<=126 else auth
+ client=anonymous(bundle)
+ client._auth=kind
+ client._token.push(token)
+ client
+
+/// Pass a raw bot token. The client adds the Bot prefix.
+bot(token str,bundle_path str="") Client!auth uses alloc io sync: _client(token,Auth.bot,bundle_path)?
+
+/// Pass an OAuth2 access token, without a scheme.
+bearer(token str,bundle_path str="") Client!auth uses alloc io sync: _client(token,Auth.bearer,bundle_path)?
+
+/// Use one fork per worker. Connections stay local and Discord bucket reservations are shared.
+Client.fork() Client uses alloc sync:
+ .{_pool=http_tls.client(_bundle) _auth=_auth _token=str.buf_from(_token) _bundle=str.buf_from(_bundle) limiter=limiter.clone() =timeout_ms max_body retries max_wait_ms}
+
+Client._headers(r Route,content_type,reason str,options ?Options=none) Buf!auth|badheader uses alloc:
+ out=str.buf_from("User-Agent: ")
+ out.push(USER_AGENT)
+ out.push("\r\nAccept-Encoding: gzip")
+ if r.auth!=Auth.anonymous:
+  _token.len>0&&(_auth==r.auth||r.auth==Auth.either) else auth
+  out.push(if _auth==Auth.bot: "\r\nAuthorization: Bot " else: "\r\nAuthorization: Bearer ")
+  out.push(_token)
+ if content_type!="":
+  upload.header(content_type) else badheader
+  out.push("\r\nContent-Type: ")
+  out.push(content_type)
+ if reason!="":
+  reason.len<=2048&&str.is_utf8(reason) else badheader
+  value=url.encode(reason)
+  value.len<=512 else badheader
+  out.push("\r\nX-Audit-Log-Reason: ")
+  out.push(value)
+ if extra=options:
+  if extra.locale!="":
+   for ch in extra.locale: str.is_alnum(ch)||ch=='-' else badheader
+   out.push("\r\nX-Discord-Locale: ")
+   out.push(extra.locale)
+  if headers=extra.headers:
+   for h in headers:
+    h.name!=""&&http_wire.token(h.name,0,h.name.len)==h.name.len&&upload.header(h.value) else badheader
+    for reserved in ["host","accept-encoding","authorization","proxy-authorization","content-length","content-type","transfer-encoding","user-agent","connection","upgrade","x-discord-locale","x-audit-log-reason"]:
+     !str.eq_ignore_ascii(h.name,reserved) else badheader
+    out.push("\r\n")
+    out.push(h.name)
+    out.push(": ")
+    out.push(h.value)
+ out
+
+/// An HTTP failure keeps its status, structured Discord error and rate headers.
+check(resp const *http.Resp)!api:
+ 200<=resp.status<300 else api
+
+code(resp const *http.Resp) ?uint:
+ raw=json.obj_get(resp.body(),"code")?
+ str.parse_u64_strict(raw) !badint: return none
+
+retry_after_ms(resp const *http.Resp) uint: limits.retry_ms(resp)
+
+/// Decode a projection with only the fields you need. A str borrows resp. A Buf owns decoded UTF-8.
+decode<T>(resp const *http.Resp) T!api|serde.SerdeErr uses alloc:
+ check(resp)?
+ serde.from_json<T>(resp.body())?
+
+/// Consume the response after checking for success. A 204 yields an empty buffer.
+expect(resp http.Resp) Buf!api uses alloc:
+ check(&resp)?
+ resp.into_body()
+
+// Dechunking already happened in std/http. Reframe decoded bytes without stale wire lengths.
+_decompress(resp http.Resp,limit uint) http.Resp!badhttp|limit uses alloc:
+ if resp.body_len==0: return resp
+ coding=resp.header("Content-Encoding") else return resp
+ if str.eq_ignore_ascii(coding,"identity"): return resp
+ str.eq_ignore_ascii(coding,"gzip") else badhttp
+ raw=resp.raw.as_str()
+ line=str.find(raw,"\r\n") else badhttp
+ out=str.buf_with_cap(resp.head_len()+resp.body_len)
+ out.push(raw[..line+2])
+ for h in resp.headers:
+  name=raw[h.name_off..h.name_off+h.name_len]
+  if str.eq_ignore_ascii(name,"Content-Encoding")||str.eq_ignore_ascii(name,"Content-Length")||str.eq_ignore_ascii(name,"Transfer-Encoding")||str.eq_ignore_ascii(name,"Trailer"): continue
+  out.push(name)
+  out.push(": ")
+  out.push(raw[h.val_off..h.val_off+h.val_len])
+  out.push("\r\n")
+ out.push("\r\n")
+ gzip.decompress_into(resp.body(),&out,limit) catch {
+  bomb: fail limit
+  badgzip|crc: fail badhttp
+ }
+ http.parse_resp_buf(out,limit)?
+
+_timeout(ctx ?*context.Context,ms int) int!canceled|deadline uses alloc io sync:
+ if c=ctx:
+  c.err()?
+  if left=c.remaining():
+   n=left.as_ms()
+   n>0 else deadline
+   if ms<0||n<ms as uint: return n as int
+ ms
+
+_wait(ctx ?*context.Context,ms uint)!canceled|deadline uses alloc io sync:
+ if ctx==none: return time.sleep_ms(ms)
+ while ms>0:
+  chunk=ms
+  chunk min=25
+  delay=_timeout(ctx,chunk as int)?
+  time.sleep_ms(delay as uint)
+  ms-=delay as uint
+
+// Never replay a transport error. Retrying an explicit 5xx requires a per-call opt in.
+_exchange<T>(pool *T,limiter *limits.Limiter,r Route,address,headers,body str,max_body uint,timeout_ms int,retries,budget uint,options ?Options=none) http.Resp!Error uses io net alloc sync:
+ ctx ?*context.Context=none
+ attempts=0
+ if extra=options:
+  ctx=extra.ctx
+  attempts=extra.retry_5xx
+ backoff=250
+ while true:
+  timeout=_timeout(ctx,timeout_ms)?
+  delay=limiter.reserve(r)
+  delay<=budget else ratelimited
+  if delay>0:
+   _wait(ctx,delay)?
+   budget-=delay
+   continue
+  incoming=pool.request(r.method,address,headers,body,max_body,timeout)?
+  response=_decompress(incoming,max_body)?
+  wait=limiter.observe(r,&response)
+  if wait>0&&wait<=budget&&retries>0:
+   retries--
+   continue
+  if 500<=response.status<600&&attempts>0&&backoff<=budget:
+   _wait(ctx,backoff)?
+   budget-=backoff
+   backoff*=2
+   backoff min=8000
+   attempts--
+   continue
+  return response
+
+Client._prepare(r Route,content_type,query,reason str,options ?Options) (Buf,Buf)!badpath|badheader|auth uses alloc:
+ path=r.path(query)?
+ headers=_headers(r,content_type,reason,options)?
+ (f"{API}{path}",headers)
+
+/// Advanced transport hook. The supplied worker must protect headers and implement http_tls.Client.request.
+Client.raw_with<T>(pool *T,r Route,body,content_type str,query str="",reason str="",options ?Options=none) http.Resp!Error uses io net alloc sync:
+ address,headers=_prepare(r,content_type,query,reason,options)?
+ _exchange(pool,&limiter,r,address,headers,body,max_body,timeout_ms,retries,max_wait_ms,options)?
+
+/// Non-JSON payloads such as upload.form and OAuth2 form data. The origin is fixed.
+Client.raw(r Route,body,content_type str,query str="",reason str="",options ?Options=none) http.Resp!Error uses io net alloc sync:
+ address,headers=_prepare(r,content_type,query,reason,options)?
+ _exchange(&_pool,&limiter,r,address,headers,body,max_body,timeout_ms,retries,max_wait_ms,options)?
+
+/// Pass JSON directly. With files, the same JSON becomes the payload_json part.
+Client.request(r Route,body str="",query str="",reason str="",files ?const []upload.File=none,options ?Options=none) http.Resp!Error uses io net alloc sync:
+ if parts=files:
+  multipart=upload.attachments(body,parts)?
+  return raw(r,multipart.data,multipart.content_type,query,reason,options)?
+ if body!=""&&!json.validate(body): fail badjson
+ raw(r,body,if body=="": "" else: "application/json",query,reason,options)?
+
+/// Send text without parsing mentions. Returns the created message as owned JSON.
+Client.send(channel_id,content str) Buf!Error|api uses io net alloc sync:
+ payload=messages.text(content)
+ expect(request(routes.create_message(channel_id),payload)?)?
+
+import std/mock
+
+struct _Fixture: calls,failures uint
+
+_Fixture.request(method,address,headers,body str,limit uint,timeout int) http.Resp!badhttp|limit uses alloc:
+ assert(method=="POST"&&address=="https://discord.com/api/v10/channels/1/messages")
+ assert(headers=="test"&&body=="{}"&&timeout==100)
+ calls++
+ if calls<=failures:
+  return http.parse_resp_buf(str.buf_from("HTTP/1.1 429 Rate Limited\r\nRetry-After: 0.125\r\nContent-Length: 2\r\n\r\n{}"),limit)?
+ http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),limit)?
+
+test "429 waits for the bucket and retries the same POST with a finite budget":
+ use clock=mock.clock_guard()
+ fixture=_Fixture{failures=1}
+ rule=limits.new()
+ r=routes.create_message("1")
+ url="https://discord.com/api/v10/channels/1/messages"
+ resp=_exchange(&fixture,&rule,r,url,"test","{}",4096,100,1,125)?
+ assert(fixture.calls==2&&resp.status==200&&expect(resp)?=="{}")
+ fixture.failures=9
+ last=_exchange(&fixture,&rule,r,url,"test","{}",4096,100,0,500)?
+ assert(last.status==429&&retry_after_ms(&last)==125&&fixture.calls==3)
+ _=_exchange(&fixture,&rule,r,url,"test","{}",4096,100,2,10) catch {ratelimited: return}?
+ assert(false)
+
+test "HTTP error JSON stays available after status checks":
+ body="{\"code\":50013,\"message\":\"Missing Permissions\"}"
+ resp=http.parse_resp_buf(f"HTTP/1.1 403 Forbidden\r\nContent-Length: {body.len}\r\n\r\n{body}",4096)?
+ assert(code(&resp)==50013&&resp.body()==body)
+ no_content=http.parse_resp_buf(str.buf_from("HTTP/1.1 204 No Content\r\n\r\n"),4096)?
+ assert(code(&no_content)==none&&expect(no_content)?=="")
+ _=expect(resp) !api: return
+ assert(false)
+
+test "authorization is selected by endpoint and never sent to tokenized routes":
+ app=bot("fake.bot.token")?
+ h=app._headers(routes.delete_message("1","2"),"application/json","☕ & tea")?
+ assert(str.contains(h,"Authorization: Bot fake.bot.token\r\nContent-Type: application/json"))
+ assert(str.ends_with(h,"X-Audit-Log-Reason: %E2%98%95%20%26%20tea"))
+ for r in [routes.execute_webhook("1","token"),routes.create_interaction_response("1","token"),routes.get_gateway()]:
+  anon=app._headers(r,"","")?
+  assert(anon==f"User-Agent: {USER_AGENT}\r\nAccept-Encoding: gzip")
+ oauth=bearer("token")?
+ h2=oauth._headers(routes.get_my_user(),"","")?
+ assert(str.ends_with(h2,"Authorization: Bearer token"))
+ for r in [routes.get_application_user_role_connection("1"),routes.get_my_oauth2_authorization(),routes.get_openid_connect_userinfo(),routes.list_my_connections(),routes.set_guild_application_command_permissions("1","2","3")]:
+  assert(oauth._headers(r,"","")?==h2)
+  _=app._headers(r,"","") catch {auth: continue}?
+  assert(false)
+
+test "local errors precede network access":
+ for bad in ["","Bot token","x\r\nY:z","x\x00","é"]:
+  _=bot(bad) !auth: continue
+  assert(false)
+ client=anonymous()
+ _=client.send("2","hello") catch {auth: return}?
+ assert(false)
+
+test "bad request body is rejected before connecting":
+ client=anonymous()
+ _=client.request(routes.get_gateway(),"{") catch {badjson: return}?
+ assert(false)
+
+test "attachment requests enforce the same route validation":
+ client=anonymous()
+ _=client.request(routes.create_message("not-an-id"),"{}",files=[upload.File{"one" "data" ""}]) catch {badpath: return}?
+ assert(false)
+
+test "no untrusted bytes can open another header":
+ client=anonymous()
+ r=routes.get_gateway()
+ long=str.repeat("a",513)
+ for reason in [long.as_str(),"\xff"]:
+  _=client._headers(r,"",reason) catch {badheader: continue}?
+  assert(false)
+ _=client.raw(r,"","x\r\nX-Injected: true") catch {badheader: return}?
+ assert(false)
+
+struct _Transport: calls uint,timeout int
+
+_Transport.request(method,address,headers,body str,limit uint,timeout_ms int) http.Resp!badhttp|limit uses alloc:
+ assert(method=="GET"&&address=="https://discord.com/api/v10/users/@me")
+ assert(str.contains(headers,"\r\nX-Discord-Locale: de\r\nIf-None-Match: v1"))
+ calls++
+ timeout=timeout_ms
+ if calls==1: return http.parse_resp_buf(str.buf_from("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"),limit)?
+ http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nX-RateLimit-Reset-After: 5\r\nX-RateLimit-Remaining: 0\r\nContent-Length: 0\r\n\r\n"),limit)?
+
+test "worker-specific transports share rate reservations and honor a request deadline":
+ use clock=mock.clock_guard()
+ primary=bot("test","local-roots.pem")?
+ worker=primary.fork()
+ assert(worker._bundle.as_str()=="local-roots.pem"&&worker._token.as_str()=="test")
+ fake=_Transport{}
+ ctx=context.with_timeout(none,time.from_sec(1))
+ headers=[Header{"If-None-Match","v1"}]
+ options=Options{ctx=&ctx locale="de" headers=headers retry_5xx=1}
+ r=routes.get_my_user()
+ resp=worker.raw_with(&fake,r,"","",options=options)?
+ assert(resp.status==200&&fake.calls==2&&fake.timeout==750)
+ assert(primary.limiter.wait_ms(r)==5000)
+ expired=false
+ _=primary.raw_with(&fake,r,"","",options=options) catch {deadline: expired=true}?
+ assert(expired&&fake.calls==2)
+
+test "custom headers cannot override managed fields or inject CRLF":
+ c=anonymous()
+ r=routes.get_gateway()
+ for field in [Header{"HOST","evil"},Header{"bad name","0"},Header{"x","\r\n"},Header{"AUTHORIZATION","bad"},Header{"Content-Length","9"}]:
+  _=c._headers(r,"","",Options{headers=[field]}) catch {badheader: continue}?
+  assert(false)
+ _=c._headers(r,"","",Options{locale="en\r\n"}) catch {badheader: return}?
+ assert(false)
+
+test "cancellation is checked before connecting":
+ ctx=context.with_cancel(none)
+ ctx.cancel()
+ client=anonymous()
+ _=client.request(routes.get_gateway(),options=Options{ctx=&ctx}) catch {canceled: return}?
+ assert(false)
+
+struct _Projection: id str,username Buf
+
+_compressed(data str) http.Resp!badhttp|limit uses alloc:
+ z=gzip.compress_str(data)
+ head=f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {z.len}\r\nX-RateLimit-Remaining: 3\r\n\r\n"
+ head.push(z)
+ http.parse_resp_buf(head,4096)?
+
+test "gzip keeps rate metadata and supports projection onto a QQ record":
+ data="{\"id\":\"18446744073709551615\",\"username\":\"\\u00e9\",\"new_field\":[{}]}"
+ decoded=_decompress(_compressed(data)?,data.len)?
+ assert(decoded.body()==data&&decoded.header("X-RateLimit-Remaining")=="3")
+ assert(decoded.header("Content-Encoding")==none&&decoded.header("Content-Length")==none)
+ user=decode<_Projection>(&decoded)?
+ assert(user.id=="18446744073709551615"&&user.username.as_str()=="é")
+ _=_decompress(_compressed(data)?,data.len-1) catch {limit: return}?
+ assert(false)
+
+test "malformed compressed bodies fail before JSON handling":
+ raw=str.buf_from("HTTP/1.1 429 Rate Limited\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nbad")
+ _=_decompress(http.parse_resp_buf(raw,4096)?,4096) catch {badhttp: return}?
+ assert(false)

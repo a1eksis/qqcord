@@ -1,0 +1,213 @@
+/// Bounded wss transport shared by the Gateway and voice.
+
+import std/bytes
+import std/ed25519
+import std/encoding
+import std/net
+import std/rand
+import std/str
+import std/tls13
+import std/tls_net
+import std/ws
+import std/ws_wire
+
+const _IO_MS=5000
+const _HEADER=16384
+pkg struct Socket:
+ _tls tls_net.TlsStream
+ _poll net.Poller
+ _input _Input
+
+struct _Input: wire Buf,pos uint,messages ws.Reassembler
+
+// The first WebSocket frame can arrive in the same record as the upgrade.
+_upgrade(key,wire str) ?uint!badws uses alloc:
+ if end=str.find(wire,"\r\n\r\n"):
+  n=end+4
+  n<=_HEADER&&ws_wire.verify_server_response(key,wire[..n]) else badws
+  return n
+ wire.len<_HEADER else badws
+ none
+
+_request(host,path,key str,port uint) Buf!badws uses alloc:
+ req=str.buf_new()
+ if port==443: ws.client_handshake_req(host,path,key,&req)
+ else: ws.client_handshake_req(f"{host}:{port}",path,key,&req)
+ req.len>0 else badws
+ req
+
+_socket(tls tls_net.TlsStream,wire Buf,pos uint) Socket uses alloc:
+ poll=net.poller()
+ poll.add(tls.conn.fd,net.POLL_IN)
+ Socket{_tls=tls _poll=poll _input=_Input{wire,pos,ws.reassembler()}}
+
+pkg open(host,path str,port uint=443,bundle str="") Socket!net|badcert|rand|badws uses alloc io net:
+ nonce byte[16]
+ rand.fill_random(nonce[..])?
+ key=encoding.b64_encode(nonce[..] as str)
+ req=_request(host,path,key,port)?
+ tls=tls_net.dial_webpki(host,port,bundle) catch {badcert: fail badcert rand: fail rand _: fail net}
+ dl=net.deadline_after(_IO_MS)?
+ tls.write_all_deadline(req,dl) !_: fail net
+ wire=str.buf_new()
+ while true:
+  n=tls.read_record_deadline(&wire,dl) !_: fail net
+  n>0 else net
+  if pos=_upgrade(key,wire)?: return _socket(tls,wire,pos)
+
+_masked(op byte,data str) Buf!rand|badws uses alloc io:
+ mask byte[4]
+ rand.fill_random(mask[..])?
+ wire=str.buf_with_cap(data.len+14)
+ ws.encode_frame(true,op,data,true,mask,&wire)
+ wire.len!=0 else badws
+ wire
+
+pkg Socket.send(op byte,data str)!net|rand|badws uses alloc io net:
+ wire=_masked(op,data)?
+ _tls.write_all_timeout(wire,_IO_MS) !_: fail net
+
+pkg Socket.finish(code half=1000) uses alloc io net:
+ payload byte[2]
+ bytes.write_u16_be(payload[..],0,code)
+ send(ws.OP_CLOSE,payload[..] as str) !_: return
+ _poll.clear()
+ _tls.shutdown_timeout(_IO_MS) !_: return
+
+_Input.next() ?(byte,Buf)!badws uses alloc:
+ if pos==wire.len: return none
+ fr,n=ws.decode_server_frame(wire.as_str()[pos..]) catch {incomplete: return none _: fail badws}
+ pos+=n
+ // The decoder owns the payload. Drop large staging buffers once their last frame is read.
+ if pos==wire.len&&wire.cap>256*1024:
+  wire.close()
+  pos=0
+ if fr.opcode>=8: return (fr.opcode,str.buf_from(fr.payload))
+ messages.push_owned(fr) !_: fail badws
+
+// Poll before entering a TLS record read. Timing out during a record closes the stream.
+pkg Socket.read(timeout_ms int) ?(byte,Buf)!net|rand|badws uses alloc io net:
+ start=_input.pos
+ next=_input.next()?
+ if next==none&&_input.pos==start:
+  if _poll.wait(timeout_ms)?==0: return none
+  _input.wire.drain_prefix(start)
+  _input.pos=0
+  n=_tls.read_record_timeout(&_input.wire,_IO_MS) !_: fail net
+  n>0 else net
+  next=_input.next()?
+ op,payload=next else return none
+ if op==ws.OP_PING:
+  send(ws.OP_PONG,payload)?
+  return none
+ if op==ws.OP_PONG: return none
+ if op==ws.OP_CLOSE: send(ws.OP_CLOSE,payload) !_: {}
+ (op,payload)
+
+test "WebSocket Host includes a nondefault port":
+ key="dGhlIHNhbXBsZSBub25jZQ=="
+ regular=_request("gateway.discord.gg","/",key,443)?
+ assert(str.contains(regular,"Host: gateway.discord.gg\r\n"))
+ other=_request("voice.example","/",key,8443)?
+ assert(str.contains(other,"Host: voice.example:8443\r\n"))
+ _=_request("voice.example","/",key,65536) !badws: return
+ assert(false)
+
+test "upgrade preserves adjacent data and rejects forged or oversized responses":
+ key="dGhlIHNhbXBsZSBub25jZQ=="
+ wire=str.buf_new()
+ ws.server_handshake_resp(key,&wire)
+ assert(_upgrade(key,wire.as_str()[..wire.len-1])?==none)
+ n=wire.len
+ wire.push("extra")
+ assert(_upgrade(key,wire)?==n)
+ oversized=str.repeat("a",_HEADER)
+ for invalid in ["HTTP/1.1 200 OK\r\n\r\n",oversized.as_str()]:
+  rejected=false
+  _=_upgrade(key,invalid) !badws: rejected=true
+  assert(rejected)
+
+test "all client frames are masked and invalid text is rejected":
+ wire=_masked(ws.OP_TEXT,"qq")?
+ fr,n=ws.decode_client_frame(wire)?
+ assert(n==wire.len&&fr.payload.as_str()=="qq")
+ _=_masked(ws.OP_TEXT,"\xff") catch {badws: return}?
+ assert(false)
+
+test "fragmented data and interleaved controls are consumed in order":
+ input=_Input{wire=str.buf_new() messages=ws.reassembler()}
+ ws.encode_server_frame(false,ws.OP_TEXT,"one",&input.wire)
+ ws.encode_server_frame(true,ws.OP_PONG,"pong",&input.wire)
+ ws.encode_server_frame(true,ws.OP_CONT,"two",&input.wire)
+ ws.encode_server_frame(true,ws.OP_BIN,"\xff",&input.wire)
+ ws.encode_server_frame(true,ws.OP_CLOSE,"\x0f\xa4",&input.wire)
+ assert(input.next()?==none)
+ pong,payload=input.next()? else fail missing
+ assert(pong==ws.OP_PONG&&payload.as_str()=="pong")
+ op,msg=input.next()? else fail missing
+ assert(op==ws.OP_TEXT&&msg.as_str()=="onetwo")
+ binary,raw=input.next()? else fail missing
+ assert(binary==ws.OP_BIN&&raw.as_str()=="\xff")
+ close,code=input.next()? else fail missing
+ assert(close==ws.OP_CLOSE&&code.as_str()=="\x0f\xa4")
+
+test "a large input buffer is released after adjacent frames have been consumed":
+ input=_Input{wire=str.buf_with_cap(512*1024) messages=ws.reassembler()}
+ ws.encode_server_frame(true,ws.OP_TEXT,"large",&input.wire)
+ ws.encode_server_frame(true,ws.OP_PING,"ping",&input.wire)
+ kind,msg=input.next()? else fail missing
+ assert(kind==ws.OP_TEXT&&msg.as_str()=="large")
+ op,control=input.next()? else fail missing
+ assert(op==ws.OP_PING&&control.as_str()=="ping")
+ assert(input.wire.cap==0&&input.pos==0&&input.next()?==none)
+ ws.encode_server_frame(true,ws.OP_TEXT,"small",&input.wire)
+ _,again=input.next()? else fail missing
+ assert(again.as_str()=="small")
+
+test "partial header awaits input and a masked server frame is invalid":
+ input=_Input{wire=str.buf_new() messages=ws.reassembler()}
+ input.wire.push("\x81")
+ assert(input.next()?==none)
+ input.wire.push("\x81")
+ _=input.next() !badws: return
+ assert(false)
+
+test "orphan continuation is invalid":
+ input=_Input{wire=str.buf_new() messages=ws.reassembler()}
+ ws.encode_server_frame(true,ws.OP_CONT,"bad",&input.wire)
+ _=input.next() catch {badws: return}?
+ assert(false)
+
+test "TLS loopback exchanges ping, application data and an orderly close":
+ listen=net.listen("127.0.0.1",0)?
+ client=net.connect("127.0.0.1",listen.port()?)?
+ server=listen.accept()?
+ seed byte[32]
+ pk byte[32]
+ ed25519.keygen(seed[..],pk[..])?
+ ch=tls_net.client_start(&client,"gateway.local",tls13.GROUP_X25519)?
+ sh=tls_net.server_start(&server,seed[..] as str,pk[..] as str,tls13.GROUP_X25519)?
+ tls=tls_net.client_finish(client,&ch,pk[..] as str)?
+ peer=tls_net.server_finish(server,&sh)?
+ socket=_socket(tls,str.buf_new(),0)
+ assert(socket.read(0)?==none)
+ wire=str.buf_new()
+ ws.encode_server_frame(true,ws.OP_PING,"hello",&wire)
+ ws.encode_server_frame(true,ws.OP_TEXT,"dispatch",&wire)
+ peer.write_all(wire)?
+ assert(socket.read(1000)?==none)
+ kind,msg=socket.read(0)? else fail missing
+ assert(kind==ws.OP_TEXT&&msg.as_str()=="dispatch")
+ socket.send(ws.OP_TEXT,"command")?
+ socket.finish()
+ for op in [ws.OP_PONG,ws.OP_TEXT,ws.OP_CLOSE]:
+  wire.clear()
+  n=peer.read_record_timeout(&wire,1000)?
+  frame,len=ws.decode_client_frame(wire)?
+  assert(frame.opcode==op&&n==len)
+  if op==ws.OP_PONG: assert(frame.payload.as_str()=="hello")
+  elif op==ws.OP_TEXT: assert(frame.payload.as_str()=="command")
+  else: assert(bytes.read_u16_be(frame.payload,0)==1000)
+ assert(peer.read_record_timeout(&wire,1000)?==0)
+ socket.send(ws.OP_TEXT,"too late") !net: return
+ assert(false)

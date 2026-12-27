@@ -1,0 +1,28 @@
+# qqcord
+
+> Discord v10 for qq 0.8.20. The core uses alloc, io, net and sync. It has no package dependencies or unsafe grants. Use one interaction handler for the Gateway and signed HTTP. Voice media uses a separate native package.
+
+## Start here
+
+- [README](https://github.com/a1eksis/qqcord#readme) Install with `qq add github.com/a1eksis/qqcord@v0.1.0` and `qq sync --locked`. Use `qq pkg-verify` to check the lock.
+- [Bot starter](https://github.com/a1eksis/qqcord/blob/main/examples/app.qq) In a consuming project change `import src/` to `import qqcord/`. Edit the command definitions and handler together. Pass both to `app.run`.
+- [QQ](https://github.com/qq-core/qq/blob/v0.8.20/llms.txt) Read the agent reference for syntax and ownership. In this checkout use `qq s --json --pub src/routes.qq` and `qq doc --compact --all src/interactions.qq` for public signatures.
+- [Cheatsheet](https://github.com/a1eksis/qqcord/blob/main/ai.txt) Short working conventions and local commands.
+
+## Pick the smallest API
+
+- [REST](https://github.com/a1eksis/qqcord/blob/main/docs/rest.md) Construct a `routes` operation by its Discord operationId. Keep the arguments alive. Send through `rest.Client.request`. Check the response or project required fields with `rest.decode<T>`. Use `std/json` for optional and raw fields.
+- [Commands and interactions](https://github.com/a1eksis/qqcord/blob/main/docs/interactions.md) Call `commands.slash`, `components.button` and `interactions.reply`. Pass a public key to the HTTP server. Acknowledge once, then use follow-ups.
+- [Gateway](https://github.com/a1eksis/qqcord/blob/main/docs/gateway.md) Receive ordered events, select intents and send commands. [Events](https://github.com/a1eksis/qqcord/blob/main/docs/events.md) describes listener routing.
+- [Sharding](https://github.com/a1eksis/qqcord/blob/main/docs/sharding.md) Let `shards.run` select a shard count. Construct one worker per shard. Use `client.fork()` for independent HTTPS pools sharing a rate limiter.
+- [State](https://github.com/a1eksis/qqcord/blob/main/docs/state.md) Apply event name and data in order. Cache views expire on mutation. Message retention is off by default. [Storage](https://github.com/a1eksis/qqcord/blob/main/docs/storage.md) is opt-in for application data and cursors.
+- [OAuth2](https://github.com/a1eksis/qqcord/blob/main/docs/oauth2.md) Installation links, authorization, tokens and revocation.
+- [Formatting](https://github.com/a1eksis/qqcord/blob/main/docs/format.md) and [CDN](https://github.com/a1eksis/qqcord/blob/main/docs/cdn.md) mentions, emoji, avatars and signed files.
+- [Voice](https://github.com/a1eksis/qqcord/blob/main/docs/voice.md) Gateway v8 and encrypted Opus with the optional POSIX driver and libdave.
+
+## Lookup and verification
+
+- [Coverage](https://github.com/a1eksis/qqcord/blob/main/docs/coverage.md) Pinned reference revisions, scope and limitations. In a checkout, run `python3 tools/routes.py --show create_message` or `--show MessageCreateRequest` for an exact upstream contract. Use `--list` to discover names.
+- [DiscordGo index](https://github.com/a1eksis/qqcord/blob/main/docs/discordgo.md) Find an equivalent starting from a Go method.
+- [Testing](https://github.com/a1eksis/qqcord/blob/main/docs/testing.md) Run `sh tools/check.sh` without credentials. Live programs require explicit invocation. [Benchmarks](https://github.com/a1eksis/qqcord/blob/main/docs/performance.md) use synthetic local replay.
+- [Discord developer docs](https://docs.discord.com/llms.txt) Verify permissions, new fields, rate limits and availability here.

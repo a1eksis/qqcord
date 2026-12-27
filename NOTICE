@@ -1,0 +1,26 @@
+qqcord
+Copyright 2026 a1eksis and contributors
+
+The core qqcord implementation is licensed under Apache-2.0.
+
+The generated route and route test files use Discord's OpenAPI specification
+under the MIT license. See LICENSE.discord-api-spec.
+https://github.com/discord/discord-api-spec/tree/860a27080be053cf05dc1a7f810eec5e0631ef43
+
+The generated command name ranges use Unicode 18.0 character data.
+See LICENSE.unicode and https://www.unicode.org/Public/18.0.0/ucd/.
+
+The HTTP, Gateway, permission and webhook checks use API facts from
+Discord's developer documentation. The reference material is available
+under CC BY-SA 4.0, with code samples under MIT.
+https://github.com/discord/discord-api-docs/tree/391bea74b9b5850901ccc1c61443f7adf31ce5d1
+
+The headset artwork adapts Cocoa the quokka and the qq mark from qq's
+Apache-2.0 brand artwork, with a headset, microphone and chat bubble.
+https://github.com/qq-core/qq-lang.com/tree/68ba9c36b13b3ef72dc296e985fcfb66987c8fc5/brand
+
+The Discord symbol comes from Discord's documentation artwork.
+https://github.com/discord/discord-api-docs/blob/391bea74b9b5850901ccc1c61443f7adf31ce5d1/logo/docs-light.svg
+Discord names and marks belong to Discord Inc. This independent project
+is not affiliated with or endorsed by Discord.
+https://discord.com/branding

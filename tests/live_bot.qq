@@ -1,0 +1,69 @@
+/// Read-only, opt-in. Compile first and give only the binary the bot token.
+import src/gateway
+import src/intents
+import src/rest
+import src/routes
+import tests/_live as live
+import src/snowflake
+import src/state
+import std/context
+import std/json
+import std/os
+import std/time
+
+import src/shards
+import std/par
+import std/str
+import std/sync
+
+struct _Probe:
+ user,guild Buf
+ owner,ready bool
+ result par.Shared<sync.Atomic>
+
+_Probe.handle(cache *state.Cache,_conn gateway.Connection,event gateway.Event) bool uses alloc sync:
+ if event.name()=="READY":
+  cache.apply(event.name(),event.data()) !_: return false
+  ready=live.matches(cache.me(),"id",user)
+  return ready
+ if event.name()=="GUILD_CREATE"&&live.matches(event.data(),"id",guild):
+  cache.apply(event.name(),event.data()) !_: return false
+  if ready&&owner&&cache.guild(guild)!=none: result.as_ref().store(1)
+  return false
+ true
+
+main()!shards.Error|badid|config|unexpected uses io alloc net sync:
+ token=os.env("DISCORD_TOKEN") else config
+ guild=os.env("DISCORD_GUILD_ID") else config
+ snowflake.valid(guild) else config
+ bot=rest.bot(token)?
+ me=live.call(&bot,routes.get_my_user())?
+ json.obj_get(me,"bot")=="true" else unexpected
+ user=json.obj_get_str(me,"id") else unexpected
+ application=live.call(&bot,routes.get_my_application())?
+ app_id=json.obj_get_str(application,"id") else unexpected
+ user.as_str()==app_id.as_str() else unexpected
+ puts("Bot and application verified")
+ metadata=live.call(&bot,routes.get_bot_gateway())?
+ plan=shards.parse(metadata)?
+ owner=gateway.shard_for(guild,plan.shards)?
+ info=live.call(&bot,routes.get_guild(guild))?
+ guild_id=json.obj_get_str(info,"id") else unexpected
+ guild_id.as_str()==guild else unexpected
+ puts("Target guild verified")
+ if channel=os.env("DISCORD_CHANNEL_ID"):
+  if channel!="":
+   snowflake.valid(channel) else config
+   ch=live.call(&bot,routes.get_channel(channel))?
+   parent=json.obj_get_str(ch,"guild_id") else unexpected
+   parent.as_str()==guild else unexpected
+   puts("Channel belongs to target guild")
+ guard=context.with_timeout(none,time.from_sec(25))
+ result=par.shared(sync.atomic(0))
+ mode=os.arg_at(1)??""
+ mode in "","zlib-stream","payload" else config
+ plan.run<_Probe>(token,.{intents=intents.GUILDS zlib_stream=mode=="zlib-stream" compress=mode=="payload"},|id,_|{
+  _Probe{str.buf_from(user),str.buf_from(guild),id==owner,false,result.clone()}
+ },ctx=&guard)?
+ result.as_ref().load()==1 else unexpected
+ puts("READY, shard assignment, GUILD_CREATE and cache verified")

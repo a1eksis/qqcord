@@ -1,0 +1,141 @@
+/// Process-local Identify limits. Each reservation spans dial through the Identify write.
+import std/context
+import std/os
+import std/par
+import std/time
+import std/vec
+
+const _DAY=86_400_000
+struct _Lane: after,next uint,busy bool
+
+struct _Ledger:
+ lanes Vec<_Lane>
+ started,total,remaining,held,reset_at uint
+
+pkg struct Starts:
+ _ledger par.SharedLock<_Ledger>
+ _id uint
+ _held bool
+
+pkg starts(shards,concurrency,total,remaining,reset_after uint) Starts uses alloc sync io:
+ width=concurrency
+ width min=shards
+ lanes=vec.with_cap<_Lane>(width)
+ for i..width: lanes.push(_Lane{next=i})
+ book=_Ledger{=lanes total remaining reset_at=(os.now_ns()+999999)/1000000+reset_after}
+ Starts{_ledger=par.shared_lock(book)}
+
+pkg Starts.for_shard(id uint) Starts uses sync:
+ Starts{_ledger=_ledger.clone() _id=id}
+
+// reset_after describes the first reset only. Later daily windows start on first use.
+_Ledger.refresh(now uint):
+ if now>=reset_at:
+  remaining=total
+  reset_at=~0
+
+_Ledger.delay(id,now uint,claim bool) uint:
+ refresh(now)
+ if remaining==0: return reset_at-now
+ width=lanes.len
+ lane=&lanes[id%width]
+ // Initial buckets start in order. Later re-identifications use only their own lane.
+ if held>=remaining||lane.busy||id>lane.next||id/width>started/width: return 25
+ if now<lane.after: return lane.after-now
+ if claim:
+  lane.busy=true
+  held++
+ 0
+
+_Ledger.finish(id,now uint,sent bool):
+ if sent: refresh(now)
+ lane=&lanes[id%lanes.len]
+ lane.busy=false
+ held--
+ if !sent: return
+ if reset_at==~0: reset_at=now+_DAY
+ remaining--
+ lane.after=now+5000
+ if lane.next==id:
+  lane.next+=lanes.len
+  started++
+
+pkg Starts.wait(guard *context.Context,claim bool=false) bool uses alloc io sync:
+ while !guard.done():
+  lock=_ledger.lock()
+  delay=lock.as_mut().delay(_id,os.now_ns()/1000000,claim)
+  lock.close()
+  if delay==0:
+   _held=claim
+   return true
+  delay min=100
+  time.sleep_ms(delay)
+ false
+
+/// A failed write may have reached Discord. Count the attempt once, even on failure.
+pkg Starts.finish(sent bool=false) uses io sync:
+ if !_held: return
+ _held=false
+ lock=_ledger.lock()
+ // Round completion up so a timer tick cannot shorten a five-second window.
+ lock.as_mut().finish(_id,(os.now_ns()+999999)/1000000,sent)
+
+import std/mock
+
+test "Identify buckets, delayed dials, canceled reservations and re-identification":
+ use clock=mock.clock_guard(0)
+ root=starts(4,2,50,5,70000)
+ ctx=context.background()
+ a=root.for_shard(0)
+ b=root.for_shard(1)
+ c=root.for_shard(2)
+ d=root.for_shard(3)
+ assert(a.wait(&ctx,true)&&b.wait(&ctx,true))
+ a.finish(true)
+ a.finish(true)
+ time.sleep_ms(5000)
+ // A slow dial in the first bucket prevents the next group from starting early.
+ timeout=context.with_timeout(none,time.from_ms(100))
+ assert(!c.wait(&timeout,true))
+ b.finish(true)
+ assert(c.wait(&ctx,true))
+ c.finish()
+ assert(c.wait(&ctx,true))
+ c.finish(true)
+ assert(d.wait(&ctx,true))
+ assert(os.now_ns()/1000000==10100)
+ d.finish(true)
+ assert(a.wait(&ctx,true))
+ a.finish(true)
+ lock=root._ledger.lock()
+ book=lock.as_mut()
+ assert(book.started==4&&book.held==0&&book.remaining==0)
+
+test "quota exhaustion waits for the advertised reset then uses daily windows":
+ use clock=mock.clock_guard(0)
+ root=starts(1,16,1,0,350)
+ ctx=context.background()
+ assert(root.wait(&ctx,true))
+ assert(os.now_ns()/1000000==350)
+ root.finish(true)
+ lock=root._ledger.lock()
+ book=lock.as_mut()
+ assert(book.delay(0,400,false)==_DAY-50)
+ assert(book.delay(0,_DAY+350,true)==0)
+ book.finish(0,_DAY+351,false)
+ assert(book.remaining==1&&book.held==0&&book.lanes.len==1)
+ // A failed dial did not start the next daily window.
+ assert(book.delay(0,_DAY+850,true)==0)
+ book.finish(0,_DAY+870,true)
+ assert(book.reset_at==2*_DAY+870)
+
+test "an in-flight reservation cannot overspend the final slot or a reset":
+ use clock=mock.clock_guard(0)
+ root=starts(2,2,2,1,1000)
+ lock=root._ledger.lock()
+ book=lock.as_mut()
+ assert(book.delay(0,0,true)==0&&book.delay(1,0,true)>0)
+ assert(book.delay(1,1000,true)==0)
+ book.finish(0,2000,true)
+ book.finish(1,2000,true)
+ assert(book.remaining==0&&book.held==0)

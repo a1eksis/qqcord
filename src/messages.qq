@@ -1,0 +1,180 @@
+/// Messages and edits disable parsing mentions by default. Extend draft() before finish().
+import std/json
+import std/json_builder: Obj
+import std/owned_set
+import std/str
+import _fields as limits
+import snowflake
+
+const NO_MENTIONS="{\"parse\":[]}"
+
+/// Omitting content leaves an existing message's content intact. Pass "" to clear it.
+draft(content ?str=none,ephemeral bool=false) Obj uses alloc:
+ msg=json.object()
+ if value=content: msg.add_str("content",value)
+ msg.add_raw("allowed_mentions",NO_MENTIONS)
+ if ephemeral: msg.add_u64("flags",64)
+ msg
+
+text(content str,ephemeral bool=false) Buf uses alloc:
+ msg=draft(content,ephemeral)
+ msg.into_buf()
+
+/// Reply in the same channel. With soft=true a deleted target becomes a normal message.
+reply(message_id,content str,soft bool=false) Obj!badid uses alloc:
+ snowflake.valid(message_id) else badid
+ ref=json.object()
+ ref.add_u64("type",0)
+ ref.add_str("message_id",message_id)
+ if soft: ref.add_bool("fail_if_not_exists",false)
+ msg=draft(content)
+ msg.add_raw("message_reference",ref.finish())
+ msg
+
+/// The channel and message identify the original. Send this body in the destination channel.
+forward(channel_id,message_id str) Buf!badid uses alloc:
+ snowflake.valid(channel_id)&&snowflake.valid(message_id) else badid
+ ref=json.object()
+ ref.add_u64("type",1)
+ ref.add_str("channel_id",channel_id)
+ ref.add_str("message_id",message_id)
+ msg=draft()
+ msg.add_raw("message_reference",ref.finish())
+ msg.into_buf()
+
+/// Discord separately rejects messages more than two weeks old.
+bulk_delete(ids const []str) Buf!badlist uses alloc:
+ 2<=ids.len<=100 else badlist
+ unique=owned_set.with_cap(ids.len)
+ arr=json.array()
+ for id in ids:
+  snowflake.valid(id)&&unique.add(id) else badlist
+  arr.add_str(id)
+ body=json.object()
+ body.add_raw("messages",arr.finish())
+ body.into_buf()
+
+/// Attach this object to the poll field of a draft.
+poll(question str,answers const []str,hours uint=24,multiple bool=false) Obj!badpoll uses alloc:
+ limits.fits(question,1,300)&&2<=answers.len<=10&&1<=hours<=768 else badpoll
+ q=json.object()
+ q.add_str("text",question)
+ options=json.array()
+ for value in answers:
+  limits.fits(value,1,55) else badpoll
+  media=json.object()
+  media.add_str("text",value)
+  answer=json.object()
+  answer.add_raw("poll_media",media.finish())
+  options.add_raw(answer.finish())
+ p=json.object()
+ p.add_raw("question",q.finish())
+ p.add_raw("answers",options.finish())
+ p.add_u64("duration",hours)
+ p.add_bool("allow_multiselect",multiple)
+ p
+
+field(name,value str,inline bool=false) Obj!badembed uses alloc:
+ limits.fits(str.trim(name),1,256)&&limits.fits(str.trim(value),1,1024) else badembed
+ part=json.object()
+ part.add_str("name",name)
+ part.add_str("value",value)
+ if inline: part.add_bool("inline",true)
+ part
+
+/// Add fields like url, image, timestamp or footer on the returned object before finish().
+embed(title str="",description str="",color ?uint=none,fields ?const []str=none) Obj!badembed uses alloc:
+ limits.fits(str.trim(title),0,256)&&limits.fits(str.trim(description),0,4096) else badembed
+ result=json.object()
+ if title!="": result.add_str("title",title)
+ if description!="": result.add_str("description",description)
+ if rgb=color:
+  rgb<=0xffffff else badembed
+  result.add_u64("color",rgb)
+ list=limits.list(fields,0,25) !_: fail badembed
+ if list.len>0: result.add_raw("fields",list)
+ result
+
+_size(item,key str,cap uint,required bool=false) uint!badembed uses alloc:
+ if !required&&json.obj_get(item,key)==none: return 0
+ value=json.obj_get_str(item,key) else badembed
+ n=limits.length(str.trim(value),cap) else badembed
+ !required||n>0 else badembed
+ n
+
+/// Build the embeds array for a draft. Enforce the combined limit after all additions.
+embeds(items const []str) Buf!badembed uses alloc:
+ list=limits.list(items,0,10) !_: fail badembed
+ count=0
+ for item in items:
+  count+=_size(item,"title",256)?+_size(item,"description",4096)?
+  if author=json.obj_get(item,"author"): count+=_size(author,"name",256,true)?
+  if footer=json.obj_get(item,"footer"): count+=_size(footer,"text",2048,true)?
+  if fields=json.obj_get(item,"fields"):
+   n=json.arr_len(fields) else badembed
+   n<=25 else badembed
+   it=json.arr_iter(fields)
+   while part=it.next():
+    count+=_size(part,"name",256,true)?+_size(part,"value",1024,true)?
+  count<=6000 else badembed
+ list
+
+test "text escapes input and never expands mentions by default":
+ plain=text("@everyone\"\n")
+ assert(plain.as_str()=="{\"content\":\"@everyone\\\"\\n\",\"allowed_mentions\":{\"parse\":[]}}")
+ quiet=text("ok",ephemeral=true)
+ assert(quiet.as_str()=="{\"content\":\"ok\",\"allowed_mentions\":{\"parse\":[]},\"flags\":64}")
+
+test "draft, reply and forward keep message IDs exact and suppress pings":
+ patch=draft()
+ assert(json.obj_get(patch.finish(),"content")==none)
+ clear=draft("")
+ assert(json.obj_get(clear.finish(),"content")=="\"\"")
+ msg=reply("18446744073709551615","@everyone",soft=true)?
+ ref=json.obj_get(msg.finish(),"message_reference")?
+ assert(ref=="{\"type\":0,\"message_id\":\"18446744073709551615\",\"fail_if_not_exists\":false}")
+ assert(json.obj_get(msg.finish(),"allowed_mentions")==NO_MENTIONS)
+ forwarded=forward("12","34")?
+ assert(json.obj_get(forwarded,"message_reference")=="{\"type\":1,\"channel_id\":\"12\",\"message_id\":\"34\"}")
+ _=forward("0","34") !badid: return
+ assert(false)
+
+test "only distinct canonical IDs enter a bulk delete":
+ body=bulk_delete(["1","2"])?
+ assert(body.as_str()=="{\"messages\":[\"1\",\"2\"]}")
+ for ids in [["3","3"],["0","1"]]:
+  _=bulk_delete(ids) !badlist: continue
+  assert(false)
+ _=bulk_delete(["3"]) !badlist: return
+ assert(false)
+
+test "poll media and duration bounds":
+ p=poll("Choose",["Tea","☕"],768,true)?
+ answer=json.arr_get(json.obj_get(p.finish(),"answers")?,1)?
+ assert(answer=="{\"poll_media\":{\"text\":\"☕\"}}")
+ assert(json.obj_get(p.finish(),"duration")=="768"&&json.obj_get(p.finish(),"allow_multiselect")=="true")
+ long=str.repeat("a",56)
+ for value in ["",long.as_str()]:
+  _=poll("Choose",[value,"tea"]) !badpoll: continue
+  assert(false)
+ _=poll("Choose",["a","b"],769) !badpoll: return
+ assert(false)
+
+test "embed limits include author, footer and fields across messages":
+ part=field("a","b",true)?
+ description=str.repeat("é",2996)
+ card=embed("c",description,0xffffff,[part.finish()])?
+ card.add_raw("footer","{\"text\":\"d\"}")
+ other=embed(description=description)?
+ other.add_raw("author","{\"name\":\"1234\"}")
+ pair=embeds([card.finish(),other.finish()])?
+ assert(json.arr_len(pair)==2)
+ _=embeds([card.finish(),other.finish(),"{\"title\":\"x\"}"]) !badembed: return
+ assert(false)
+
+test "bad embed parts are rejected before use":
+ for raw in ["{\"author\":{}}","{\"fields\":[{\"value\":\"\"}]}","{\"title\":42}","{\"fields\":true}","{},{}"]:
+  _=embeds([raw]) !badembed: continue
+  assert(false)
+ _=embed(color=16777216) !badembed: return
+ assert(false)

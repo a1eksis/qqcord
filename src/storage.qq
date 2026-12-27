@@ -1,0 +1,144 @@
+/// Persistent app data. Share one handle per file across shards. The Gateway cache stays in memory.
+import std/kv
+import std/par
+import std/str
+import snowflake
+pub import std/kv: KvErr,Stats
+
+struct Store: _db par.SharedLock<kv.Db>
+
+/// Reject damaged logs by default. recover=true allows std/kv to truncate a torn tail.
+open(path str,recover bool=false,max_bytes uint=kv.DEFAULT_MAX_WAL_BYTES,max_records uint=kv.DEFAULT_MAX_RECORDS) Store!KvErr uses alloc io sync:
+ db=if recover: kv.open(path,max_bytes,max_records)? else: kv.open_strict(path,max_bytes,max_records)?
+ Store{par.shared_lock(db)}
+
+Store.clone() Store uses sync: Store{_db.clone()}
+
+Store.stats() Stats uses sync:
+ use guard=_db.lock()
+ guard.as_mut().stats()
+
+/// The caller owns the value. Subsequent writes on other threads cannot invalidate it.
+Store.get(key str) ?Buf uses alloc sync:
+ use guard=_db.lock()
+ value=guard.as_mut().get(key)?
+ str.buf_from(value)
+
+Store.compact()!KvErr uses alloc io sync:
+ use guard=_db.lock()
+ guard.as_mut().compact()?
+
+// Compact once when obsolete frames reach a configured limit. Never retry I/O errors.
+_batch(db *kv.Db,keys,values const []str)!KvErr uses alloc io:
+ db.put_batch(keys,values) catch {
+  toolarge: {
+   db.stats().dead_bytes>0 else toolarge
+   db.compact()?
+   db.put_batch(keys,values)?
+  }
+ }?
+
+/// Validate a batch before appending. A process crash can still leave a complete prefix.
+Store.put_batch(keys,values const []str)!KvErr uses alloc io sync:
+ use guard=_db.lock()
+ _batch(guard.as_mut(),keys,values)?
+
+/// Skip unchanged values without growing the log.
+Store.put(key,value str)!KvErr uses alloc io sync:
+ use guard=_db.lock()
+ db=guard.as_mut()
+ if db.get(key)==value: return
+ _batch(db,[key],[value])?
+
+Store.del(key str) bool!KvErr uses alloc io sync:
+ use guard=_db.lock()
+ db=guard.as_mut()
+ db.del(key) catch {
+  toolarge: {
+   db.stats().dead_bytes>0 else toolarge
+   db.compact()?
+   return db.del(key)?
+  }
+ }?
+
+/// Atomically advance a snowflake cursor. Late and repeated events leave it unchanged.
+Store.advance(key,id str) bool!KvErr|badid uses alloc io sync:
+ next=snowflake.parse(id)?
+ use guard=_db.lock()
+ db=guard.as_mut()
+ if old=db.get(key):
+  if next<=snowflake.parse(old)?: return false
+ _batch(db,[key],[id])?
+ true
+
+import std/fs
+
+test "settings, binary payloads and cursors persist across reopen":
+ root=fs.temp_dir_new("qqcord-store-")?
+ defer _=fs.remove_all(root.as_str())
+ file=f"{root}/bot.wal"
+ if true:
+  s=open(file)?
+  assert(s.get("missing")==none)
+  s.put_batch(["guild/1","bin","empty"],["{}","\xff\x00",""])?
+  initial=s.stats()
+  s.put("empty","")?
+  assert(s.stats().wal_bytes==initial.wal_bytes)
+  shared=s.clone()
+  old=shared.get("guild/1")?
+  s.put("guild/1","edited")?
+  assert(old.as_str()=="{}"&&s.stats().entries==3)
+  assert(shared.advance("messages/2","9")?)
+  assert(s.advance("messages/2","10")?)
+  assert(!shared.advance("messages/2","9")?&&!s.advance("messages/2","10")?)
+  assert(s.del("empty")?&&!s.del("empty")?)
+  shared.compact()?
+ db=open(file)?
+ assert(db.stats().entries==3&&db.stats().recovered_frames==3)
+ assert(db.get("guild/1")?=="edited"&&db.get("bin")?=="\xff\x00")
+ assert(db.get("messages/2")?=="10")
+ _=db.advance("guild/1","5") catch {badid: return}?
+ assert(false)
+
+test "compaction recovers space and respects the live entry limit":
+ root=fs.temp_dir_new("qqcord-compact-")?
+ defer _=fs.remove_all(root.as_str())
+ file=f"{root}/bot.wal"
+ db=open(file,max_records=2)?
+ db.put("a","foo")?
+ db.put("a","bar")?
+ db.put("a","baz")?
+ assert(db.get("a")?=="baz")
+ assert(db.del("a")?&&db.stats().entries==0)
+ db.put_batch(["a","b"],["one","two"])?
+ db.put("c","three") catch {toolarge: return}?
+ assert(false)
+
+test "torn tail recovery requires explicit opt in":
+ root=fs.temp_dir_new("qqcord-torn-")?
+ defer _=fs.remove_all(root.as_str())
+ file=f"{root}/bot.wal"
+ if true:
+  db=open(file)?
+  db.put("bot","ok")?
+ fs.append_all(file,"x")?
+ damaged=false
+ _=open(file) catch {corrupt: damaged=true}?
+ assert(damaged)
+ restored=open(file,recover=true)?
+ assert(restored.get("bot")?=="ok"&&restored.stats().truncated_tail_bytes==1)
+
+_writer(s Store) bool uses alloc io sync:
+ for i..128:
+  id=f"{i+1}"
+  _=s.advance("checkpoint",id) !_: return false
+ true
+
+test "shard workers cannot race a committed cursor backwards":
+ root=fs.temp_dir_new("qqcord-shared-")?
+ defer _=fs.remove_all(root.as_str())
+ file=f"{root}/bot.wal"
+ s=open(file)?
+ job=par.go(_writer,s.clone())?
+ _=s.advance("checkpoint","99")?
+ assert(job.join()&&s.get("checkpoint")?=="128")

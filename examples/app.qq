@@ -1,0 +1,48 @@
+/// Gateway by default. Run with http to serve the same interactions behind HTTPS.
+import src/app
+import src/commands
+import src/components
+import src/interactions
+import std/str
+
+_ping() Buf!badcomponent|badcallback uses alloc:
+ button=components.button("qqcord.confirm","Test button",components.PRIMARY)?
+ row=components.row([button.finish()])?
+ msg=components.message([row.finish()],ephemeral=true,legacy_content="Pong!")?
+ interactions.callback(interactions.MESSAGE,msg)?
+
+handle(x interactions.Interaction) Buf uses alloc:
+ if x.kind==interactions.COMMAND:
+  if x.name=="ping": return _ping() !_: interactions.reply("Pong!",ephemeral=true)
+  if x.name=="echo":
+   if option=x.option("text"):
+    if text=option.text(): return interactions.reply(text,ephemeral=true)
+ if x.kind==interactions.COMPONENT&&x.custom_id=="qqcord.confirm":
+  return interactions.callback(interactions.UPDATE,"{\"content\":\"Button received.\",\"components\":[]}") !_: interactions.update("Button received.")
+ if x.kind==interactions.AUTOCOMPLETE:
+  return interactions.autocomplete() !_: str.buf_new()
+ interactions.reply("Unknown command or missing input.",ephemeral=true)
+
+_definitions() (Buf,Buf)!badcommand uses alloc:
+ text=commands.option(commands.STRING,"text","Text to repeat",required=true)?
+ text.add_u64("min_length",1)
+ text.add_u64("max_length",2000)
+ (commands.slash("ping","Check the bot")?,commands.slash("echo","Repeat text privately",[text.finish()])?)
+
+main()!app.Error uses alloc io net sync:
+ ping,echo=_definitions()?
+ app.run(handle,[ping.as_str(),echo.as_str()])?
+
+test "example commands produce private replies that do not ping anyone":
+ ping=interactions.parse("{\"type\":2,\"id\":\"1\",\"application_id\":\"2\",\"token\":\"t\",\"data\":{\"name\":\"ping\"}}")?
+ reply=handle(ping)
+ assert(interactions.valid_response(interactions.COMMAND,reply))
+ assert(str.contains(reply,"qqcord.confirm")&&str.contains(reply,"\"flags\":64"))
+ echo=interactions.parse("{\"type\":2,\"id\":\"1\",\"application_id\":\"2\",\"token\":\"t\",\"data\":{\"name\":\"echo\",\"options\":[{\"type\":3,\"name\":\"text\",\"value\":\"@everyone\"}]}}")?
+ assert(handle(echo)==interactions.reply("@everyone",true))
+
+test "registration payloads match the handler and the content limit":
+ ping,echo=_definitions()?
+ assert(str.contains(ping,"\"name\":\"ping\""))
+ assert(str.contains(echo,"\"name\":\"echo\"")&&str.contains(echo,"\"name\":\"text\""))
+ assert(str.contains(echo,"\"max_length\":2000"))

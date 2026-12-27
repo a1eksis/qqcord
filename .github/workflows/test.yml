@@ -1,0 +1,25 @@
+name: Test
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  qqcord:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install qq 0.8.20
+        working-directory: ${{ runner.temp }}
+        run: |
+          sdk=qq-v0.8.20-x86_64-linux
+          curl --retry 3 -fsSLo "$sdk.tar.gz" "https://github.com/qq-core/qq/releases/download/v0.8.20/$sdk.tar.gz"
+          echo "00de3ca42359a742893426a034ab00cba1a32cef7fd44dd80a84ce23efa584c5  $sdk.tar.gz" | sha256sum -c
+          tar -xzf "$sdk.tar.gz"
+          echo "$PWD/$sdk/bin" >> "$GITHUB_PATH"
+          echo "QQ_STD=$PWD/$sdk/std" >> "$GITHUB_ENV"
+      - name: Verify the library, consumer and pinned references
+        run: sh tools/check.sh

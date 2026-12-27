@@ -1,0 +1,113 @@
+/// Opt-in. Only touch the message created here. Verify its matching Gateway events.
+import src/cdn
+import src/gateway
+import src/intents
+import src/messages
+import src/rest
+import src/routes
+import src/snowflake
+import src/state
+import src/upload
+import tests/_live as live
+import std/context
+import std/io
+import std/json
+import std/os
+import std/time
+
+type Error=rest.Error|gateway.Error|api|badembed|config|unexpected
+const _FILE="qqcord multipart round trip.\n"
+const _EDIT="qqcord live check · edited"
+
+_attachment(message str)!Error uses alloc io net:
+ files=json.obj_get(message,"attachments") else unexpected
+ f=json.arr_get(files,0) else unexpected
+ live.matches(f,"filename","qqcord.txt") else unexpected
+ url=json.obj_get_str(f,"url") else unexpected
+ _=cdn.attachment(url)?
+ resp=cdn.fetch(url,4096)?
+ rest.check(&resp)?
+ resp.body()==_FILE else unexpected
+
+_roundtrip(bot *rest.Client,channel,me str) Buf!Error uses alloc io net sync:
+ part=messages.field("Transport","Multipart over HTTPS")?
+ card=messages.embed("qqcord live check","This temporary message tests file uploads and reactions.",0x5865f2,[part.finish()])?
+ msg=messages.draft()
+ cards=messages.embeds([card.finish()])?
+ msg.add_raw("embeds",cards)
+ payload=upload.File{"qqcord.txt",_FILE,"text/plain"}
+ created=live.call(bot,routes.create_message(channel),msg.finish(),files=[payload])?
+ id=json.obj_get_str(created,"id") else unexpected
+ snowflake.valid(id)&&live.matches(created,"channel_id",channel) else unexpected
+ author=json.obj_get(created,"author") else unexpected
+ live.matches(author,"id",me) else unexpected
+ removed=false
+ defer {
+  if !removed {
+   _=live.call(bot,routes.delete_message(channel,id)) !_: io.eprintln("Message cleanup failed")
+  }
+ }
+ fetched=live.call(bot,routes.get_message(channel,id))?
+ _attachment(fetched)?
+ puts("Verified embed, file upload, signed attachment and CDN download")
+ edit=messages.text(_EDIT)
+ edited=live.call(bot,routes.update_message(channel,id),edit)?
+ live.matches(edited,"content",_EDIT) else unexpected
+ _=live.call(bot,routes.add_my_message_reaction(channel,id,"✅"))?
+ users=live.call(bot,routes.list_message_reactions_by_emoji(channel,id,"✅"))?
+ it=json.arr_iter(users)
+ seen=false
+ while user=it.next():
+  if live.matches(user,"id",me): seen=true
+ it.ok()&&seen else unexpected
+ _=live.call(bot,routes.delete_my_message_reaction(channel,id,"✅"))?
+ _=live.call(bot,routes.delete_message(channel,id))?
+ removed=true
+ puts("Verified edit, add/list/remove reaction and delete")
+ id.take()
+
+main()!Error uses alloc io net sync:
+ token=os.env("DISCORD_TOKEN") else config
+ guild=os.env("DISCORD_GUILD_ID") else config
+ channel=os.env("DISCORD_CHANNEL_ID") else config
+ snowflake.valid(guild)&&snowflake.valid(channel) else config
+ bot=rest.bot(token)?
+ info=live.call(&bot,routes.get_channel(channel))?
+ live.matches(info,"guild_id",guild) else config
+ me=live.call(&bot,routes.get_my_user())?
+ user=json.obj_get_str(me,"id") else unexpected
+ guard=context.with_timeout(none,time.from_sec(60))
+ id Buf
+ cache=state.cache(1)
+ created=false
+ edited=false
+ deleted=false
+ added=false
+ removed=false
+ flags=intents.GUILD_MESSAGES|intents.GUILD_MESSAGE_REACTIONS
+ gateway.run(token,.{intents=flags zlib_stream=true},|_,event|{
+  name=event.name()
+  raw=event.data()
+  if name=="READY"&&id.len==0 {
+   target=_roundtrip(&bot,channel,user) !_: return false
+   id.push(target)
+  }
+  if id.len==0||!live.matches(raw,"channel_id",channel) {return true}
+  if live.matches(raw,"id",id) {
+   cache.apply(name,raw) !_: return false
+   if name=="MESSAGE_CREATE" {created=cache.message(channel,id)!=none}
+   if name=="MESSAGE_UPDATE"&&live.matches(raw,"content",_EDIT) {
+    edited=live.matches(cache.message(channel,id)??"","content",_EDIT)
+   }
+   if name=="MESSAGE_DELETE" {deleted=cache.message(channel,id)==none}
+  }
+  if live.matches(raw,"message_id",id)&&live.matches(raw,"user_id",user) {
+   if name=="MESSAGE_REACTION_ADD" {added=true}
+   if name=="MESSAGE_REACTION_REMOVE" {removed=true}
+  }
+  !(created&&edited&&deleted&&added&&removed)
+ },&guard)?
+ if !(created&&edited&&deleted&&added&&removed):
+  io.eprintln(f"Observed Gateway create {created}, edit {edited}, reaction {added}/{removed}, delete {deleted}")
+  fail unexpected
+ puts("All five Gateway events over zlib-stream and cache transitions verified")

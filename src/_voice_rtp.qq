@@ -1,0 +1,171 @@
+/// RTP-size authenticated packets. The unencrypted header is authenticated as AAD.
+
+import std/aead
+// shortcut: QQ 0.8.20 exposes AES-GCM through this SDK module, use std/aead when exported there.
+import std/_tls_aes as aes
+import std/bytes
+import std/crypto
+import std/json
+import std/str
+
+pkg const AES="aead_aes256_gcm_rtpsize"
+pkg const XCHACHA="aead_xchacha20_poly1305_rtpsize"
+pkg const MAX_FRAME=2048
+pkg const MAX_PACKET=4096
+/// One 20 ms Opus silence packet.
+const SILENCE="\xf8\xff\xfe"
+
+pkg struct Cipher:
+ _key byte[32]
+ _ssrc,_sequence,_timestamp,_counter uint
+ _aes bool
+
+pkg struct Frame: ssrc,sequence,timestamp uint,data str
+
+pkg mode(modes str) str!badvoice:
+ selected=""
+ it=json.arr_iter(modes)
+ while raw=it.next():
+  if raw.len<2||raw[0]!='"': continue
+  name=raw[1..raw.len-1]
+  if name==AES: selected=AES
+  if name==XCHACHA&&selected=="": selected=XCHACHA
+ it.ok()&&selected!="" else badvoice
+ selected
+
+pkg clear_secret(data bytes): crypto.ct_zero_slice(data)
+
+pkg Cipher.close():
+ clear_secret(_key[..])
+ _ssrc=0
+
+pkg Cipher.start(ssrc uint,chosen,key str)!badvoice:
+ _ssrc==0&&0<ssrc<=0xffff_ffff&&(chosen==AES||chosen==XCHACHA) else badvoice
+ it=json.arr_iter(key)
+ for i..32:
+  raw=it.next() else badvoice
+  v=str.parse_u64_strict(raw) !_: fail badvoice
+  v<=255 else badvoice
+  _key[i]=v as byte
+ it.next()==none&&it.ok() else badvoice
+ _ssrc=ssrc
+ _aes=chosen==AES
+
+pkg Cipher.seal(frame,out bytes,samples uint) uint!badvoice|rekey:
+ _ssrc!=0&&0<frame.len<=MAX_FRAME&&out.len>=frame.len+32 else badvoice
+ // Never repeat a 32-bit nonce in a voice session, including after a resume.
+ _counter<=0xffff_ffff else rekey
+ nonce byte[24]
+ bytes.write_u32_be(nonce[..],0,_counter)
+ out[0]=0x80
+ out[1]=0x78
+ bytes.write_u16_be(out,2,_sequence)
+ bytes.write_u32_be(out,4,_timestamp)
+ bytes.write_u32_be(out,8,_ssrc)
+ tag=12+frame.len
+ suffix=tag+16
+ _=bytes.copy_slice(out[suffix..suffix+4],nonce[..4])
+ aad byte[12]
+ auth byte[16]
+ _=bytes.copy_slice(aad[..],out[..12])
+ if _aes:
+  aes.seal(_key[..] as str,nonce[..12] as str,aad[..] as str,frame as str,out[12..tag],auth[..]) !_: fail badvoice
+ else:
+  aead.xseal(_key[..],nonce[..],aad[..],frame,out[12..tag],auth[..]) !_: fail badvoice
+ _=bytes.copy_slice(out[tag..suffix],auth[..])
+ _counter+=1
+ _sequence=(_sequence+1)&0xffff
+ _timestamp=(_timestamp+samples)&0xffff_ffff
+ suffix+4
+
+pkg Cipher.open(wire,plain bytes) ?Frame:
+ if _ssrc==0||wire.len<=32||wire.len>MAX_PACKET: return none
+ if wire[0]>>6!=2||(wire[1]&0x7f)!=0x78: return none
+ head=12+4*(wire[0] as uint&15)
+ extra=0
+ if wire[0]&0x10!=0:
+  if head+4>wire.len: return none
+  extra=bytes.read_u16_be(wire,head+2)*4
+  head+=4
+ suffix=wire.len-4
+ tag=suffix-16
+ if head+extra>=tag||tag-head>plain.len: return none
+ n=tag-head
+ nonce byte[24]
+ _=bytes.copy_slice(nonce[..4],wire[suffix..])
+ if _aes:
+  aes.open(_key[..] as str,nonce[..12] as str,wire[..head] as str,wire[head..tag] as str,wire[tag..suffix] as str,plain[..n]) !_: return none
+ else:
+  aad byte[12+15*4+4]
+  auth byte[16]
+  _=bytes.copy_slice(aad[..],wire[..head])
+  _=bytes.copy_slice(auth[..],wire[tag..suffix])
+  aead.xopen(_key[..],nonce[..],aad[..head],wire[head..tag],auth[..],plain[..n]) !_: return none
+ if wire[0]&0x20!=0:
+  pad=plain[n-1]
+  if pad==0||pad>=n-extra: return none
+  n-=pad
+ Frame{bytes.read_u32_be(wire,8),bytes.read_u16_be(wire,2),bytes.read_u32_be(wire,4),plain[extra..n] as str}
+
+const _TEST_KEY="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]"
+
+test "prefer AES-GCM and require a current RTP-size mode":
+ assert(mode("[\"aead_xchacha20_poly1305_rtpsize\",\"aead_aes256_gcm_rtpsize\"]")?==AES)
+ assert(mode("[\"aead_xchacha20_poly1305_rtpsize\"]")?==XCHACHA)
+ for input in ["[\"xsalsa20_poly1305\"]","[\"aead_aes256_gcm_rtpsize\",]","[]"]:
+  _=mode(input) !badvoice: continue
+  assert(false)
+
+test "key validation and reuse protection":
+ c=Cipher{}
+ for key in ["[1]","[256]","[\"0\"]","[-1]","{}","[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]"]:
+  c.start(1,AES,key) !badvoice: continue
+  assert(false)
+ c.start(1,AES,_TEST_KEY)?
+ c.start(1,AES,_TEST_KEY) !badvoice: return
+ assert(false)
+
+test "wire matches independently sealed libsodium and OpenSSL vectors":
+ sodium="\x80\x78\x12\x34\x00\x00\x04\x08\x87\x65\x43\x21\xf1\x58\xaf\x42\xc9\x35\x07\x6d\xc2\x79\x60\x8b\xfc\x5e\xb1\xfd\x12\x46\xde\x00\x00\x00\x01"
+ openssl="\x80\x78\x12\x34\x00\x00\x04\x08\x87\x65\x43\x21\xbc\xc9\x33\x11\x92\x80\x86\x13\x36\x92\xa1\xe2\xb9\xd8\x45\x41\xc4\xae\x5c\x00\x00\x00\x01"
+ for chosen in [AES,XCHACHA]:
+  c=Cipher{_counter=1 _sequence=0x1234 _timestamp=0x408}
+  c.start(0x87654321,chosen,_TEST_KEY)?
+  wire byte[64]
+  plain byte[16]
+  payload byte[3]=[0xf8,0xff,0xfe]
+  n=c.seal(payload[..],wire[..],960)?
+  expected=if chosen==AES: openssl else: sodium
+  assert(wire[..n] as str==expected)
+  frame=c.open(wire[..n],plain[..])?
+  assert(frame.data==SILENCE&&frame.ssrc==0x87654321&&frame.sequence==0x1234&&frame.timestamp==0x408)
+  assert(c._counter==2&&c._sequence==0x1235&&c._timestamp==0x7c8)
+  for i..n:
+   wire[i]^=1
+   assert(c.open(wire[..n],plain[..])==none)
+   wire[i]^=1
+  for i..n: assert(c.open(wire[..i],plain[..])==none)
+
+test "authenticated CSRC extension and RTP padding":
+ c=Cipher{}
+ c.start(1,XCHACHA,_TEST_KEY)?
+ wire byte[64]
+ plain byte[32]
+ n=bytes.copy_slice(wire[..],"\xb1\x78\x12\x34\x00\x00\x04\x08\x87\x65\x43\x21\x31\x32\x33\x34\xbe\xde\x00\x01\x3c\x91\x66\x18\x00\x70\xe4\xac\xce\xe5\xa3\x2d\xf5\xd0\x4e\x13\x3c\x43\xdc\x1c\x9e\x13\x23\xcc\xc6\xa2\x00\x00\x00\x01")
+ frame=c.open(wire[..n],plain[..])?
+ assert(frame.data=="opus")
+ assert(c.open(wire[..n],plain[..2])==none)
+ wire[0]=0x9f
+ assert(c.open(wire[..n],plain[..])==none)
+ n=bytes.copy_slice(wire[..],"\xa0\x78\x12\x34\x00\x00\x04\x08\x87\x65\x43\x21\x09\xf3\xd9\x43\xd8\x2a\xca\x27\xca\x9a\x87\x33\xe9\x76\x52\x64\x54\x00\x00\x00\x01")
+ assert(c.open(wire[..n],plain[..])==none)
+
+test "RTP sequence and timestamp wrap but nonce exhaustion requires a fresh session":
+ c=Cipher{_counter=0xffff_ffff _sequence=65535 _timestamp=0xffff_ffff}
+ c.start(1,XCHACHA,_TEST_KEY)?
+ wire byte[64]
+ frame byte[1]
+ _=c.seal(frame[..],wire[..],960)?
+ assert(c._sequence==0&&c._timestamp==959)
+ _=c.seal(frame[..],wire[..],960) catch {rekey: return}?
+ assert(false)

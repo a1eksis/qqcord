@@ -1,0 +1,467 @@
+/// Interaction payloads from Gateway INTERACTION_CREATE and signed HTTP requests.
+import std/json
+import std/str
+import snowflake
+import messages
+import components
+import commands
+import _wire as wire
+import _fields as fields
+
+const PING=1
+const COMMAND=2
+const COMPONENT=3
+const AUTOCOMPLETE=4
+const MODAL_SUBMIT=5
+const SKU_PURCHASE_ELIGIBILITY=6
+
+const GUILD=0
+const BOT_DM=1
+const PRIVATE_CHANNEL=2
+const GUILD_INSTALL=0
+const USER_INSTALL=1
+
+/// Display label for an incoming interaction type.
+kind_name(kind uint) ?str:
+ match kind:
+  PING: "Ping"
+  COMMAND: "ApplicationCommand"
+  COMPONENT: "MessageComponent"
+  AUTOCOMPLETE: "ApplicationCommandAutocomplete"
+  MODAL_SUBMIT: "ModalSubmit"
+  SKU_PURCHASE_ELIGIBILITY: "SocialLayerSKUPurchaseEligibility"
+  _: none
+
+/// Owns the payload so a handler can queue it after acknowledging the request.
+struct Interaction:
+ kind uint
+ raw,id,application_id,token,name,custom_id Buf
+
+/// A command option or submitted component. value is raw JSON, including arrays and null.
+struct Input:
+ kind uint
+ name Buf
+ raw,value str
+
+struct _Envelope: kind,id,application_id,token,data,event str
+struct _Routing: name,custom_id str
+
+/// Parse a complete payload. HTTP callers must authenticate its exact bytes first.
+parse(raw str) Interaction!badinteraction uses alloc:
+ x=_parse(raw)?
+ x.raw=str.buf_from(raw)
+ x
+
+pkg parse_owned(raw Buf) Interaction!badinteraction uses alloc:
+ x=_parse(raw)?
+ x.raw=raw
+ x
+
+_parse(raw str) Interaction!badinteraction uses alloc:
+ frame=fields.read<_Envelope>(raw) else badinteraction
+ frame.event=="" else badinteraction
+ kind=str.parse_u64_strict(frame.kind) !_: fail badinteraction
+ if kind==PING: return .{=kind}
+ COMMAND<=kind<=SKU_PURCHASE_ELIGIBILITY else badinteraction
+ id=fields.decode(frame.id) else badinteraction
+ application_id=fields.decode(frame.application_id) else badinteraction
+ token=fields.decode(frame.token) else badinteraction
+ snowflake.valid(id)&&snowflake.valid(application_id)&&token.len>0 else badinteraction
+ route=fields.read<_Routing>(frame.data) else badinteraction
+ name=fields.decode(route.name) ??str.buf_new()
+ custom_id=fields.decode(route.custom_id) ??str.buf_new()
+ if kind in COMMAND,AUTOCOMPLETE:
+  name.len>0 else badinteraction
+ elif kind in COMPONENT,MODAL_SUBMIT:
+  custom_id.len>0 else badinteraction
+ .{=kind id application_id token name custom_id}
+
+/// Unmodified data object, empty for ping.
+Interaction.data() str: json.obj_get(raw,"data") ??""
+
+/// The invoking user object, in a guild or DM.
+Interaction.user() ?str:
+ member,dm=json.obj_get_pair(raw,"member","user")?
+ if member!="": return json.obj_get(member,"user")
+ if dm=="": none else: dm
+
+/// Surface where Discord presented the command.
+Interaction.context() ?uint:
+ value=json.obj_get(raw,"context")?
+ n=str.parse_u64_strict(value) !_: return none
+ if n<=PRIVATE_CHANNEL: n else: none
+
+/// Installation owner, which may differ from the invoking user. A guild install in a DM uses "0".
+Interaction.authorizer(installation uint) ?str:
+ if installation>USER_INSTALL: return none
+ owners=json.obj_get(raw,"authorizing_integration_owners")?
+ value=json.obj_get(owners,if installation==GUILD_INSTALL: "0" else: "1")?
+ if installation==GUILD_INSTALL&&value=="\"0\"": return "0"
+ wire.id(value)
+
+/// Resolve the target of a user or message context command.
+Interaction.target() ?str:
+ if kind!=COMMAND: return none
+ details=data()
+ target,command=json.obj_get_pair(details,"target_id","type")?
+ target_id=wire.id(target)?
+ typ=str.parse_u64_strict(command) !_: return none
+ match typ:
+  commands.USER_COMMAND: resolved("users",target_id)
+  commands.MESSAGE_COMMAND: resolved("messages",target_id)
+  _: none
+
+/// Resolve a snowflake under users, members, roles, channels, messages or attachments.
+Interaction.resolved(section,id str) ?str:
+ table=json.obj_get(data(),"resolved")?
+ json.obj_get(json.obj_get(table,section)?,id)
+
+/// Resolve an argument, selected entity or upload without a REST request.
+Interaction.resolve(input const *Input,index uint=0) ?str:
+ kind_id=input.kind
+ value=input.value
+ if kind in COMMAND,AUTOCOMPLETE:
+  if index!=0: return none
+ elif kind in COMPONENT,MODAL_SUBMIT:
+  kind_id=match input.kind:
+   components.USER_SELECT: commands.USER
+   components.ROLE_SELECT: commands.ROLE
+   components.CHANNEL_SELECT: commands.CHANNEL
+   components.MENTIONABLE_SELECT: commands.MENTIONABLE
+   components.FILE_UPLOAD: commands.ATTACHMENT
+   _: return none
+  value=json.arr_get(input.value,index)?
+ else: return none
+ target_id=wire.id(value)?
+ match kind_id:
+  commands.USER: resolved("users",target_id)
+  commands.ROLE: resolved("roles",target_id)
+  commands.CHANNEL: resolved("channels",target_id)
+  commands.ATTACHMENT: resolved("attachments",target_id)
+  commands.MENTIONABLE:
+   if user=resolved("users",target_id): return user
+   resolved("roles",target_id)
+  _: none
+
+struct _Control: kind,component_type,custom_id,value,values str
+
+_field(raw,key str) ?Input uses alloc:
+ entry=fields.read<_Control>(raw)?
+ name=fields.decode(entry.custom_id,key)?
+ kind=str.parse_u64_strict(entry.kind) !_: 0
+ if kind==0: kind=str.parse_u64_strict(entry.component_type) !_: 0
+ value=if entry.value!="": entry.value else: entry.values
+ .{=kind name raw value}
+
+struct _Option: name,kind,value,focused,options str
+
+_option(options,want str,focused bool,depth uint) ?Input uses alloc:
+ it=json.arr_iter(options)
+ while item=it.next():
+  entry=fields.read<_Option>(item) else continue
+  kind=str.parse_u64_strict(entry.kind) !_: 0
+  if entry.name?[0]!='"': continue
+  if !focused||entry.focused=="true":
+   if name=fields.decode(entry.name,if focused: none else: want):
+    return .{=kind name raw=item value=entry.value}
+  if depth<2&&kind in 1,2:
+   if child=_option(entry.options,want,focused,depth+1): return child
+ none
+
+/// Find an argument, including in the invoked subcommand or subcommand group.
+Interaction.option(name str) ?Input uses alloc:
+ _option(json.obj_get(data(),"options")?,name,false,0)
+
+/// Scope lookup to the selected group or subcommand when names repeat.
+Input.option(name str) ?Input uses alloc:
+ _option(json.obj_get(raw,"options")?,name,false,0)
+
+/// Find the option currently being autocompleted.
+Interaction.focused() ?Input uses alloc:
+ _option(json.obj_get(data(),"options")?,"",true,0)
+
+/// Look up a message component or a submitted modal input by custom_id.
+Interaction.field(key str) ?Input uses alloc:
+ if kind==COMPONENT:
+  if custom_id==key: return _field(data(),key)
+  return none
+ it=json.arr_iter(json.obj_get(data(),"components")?)
+ while layout=it.next():
+  child,children=json.obj_get_pair(layout,"component","components") else continue
+  if child!="":
+   if input=_field(child,key): return input
+  if children!="":
+   row=json.arr_iter(children)
+   while child=row.next():
+    if input=_field(child,key): return input
+ none
+
+/// String argument, selected snowflake, text input or radio value.
+Input.text() ?Buf uses alloc: fields.decode(value)
+
+/// Selected value, including uploaded attachment IDs.
+Input.selected(index uint=0) ?Buf uses alloc: fields.decode(json.arr_get(value,index)?)
+
+Input.integer() ?int: str.parse_i64_strict(value) !_: return none
+Input.unsigned() ?uint: str.parse_u64_strict(value) !_: return none
+Input.number() ?f64:
+ p=json.parser(value)
+ p.parse_f64()
+
+Input.boolean() ?bool:
+ p=json.parser(value)
+ p.parse_bool()
+
+const PONG=1
+const MESSAGE=4
+const DEFERRED=5
+const DEFERRED_UPDATE=6
+const UPDATE=7
+const SUGGESTIONS=8
+const MODAL=9
+const PREMIUM_REQUIRED=10
+const LAUNCH_ACTIVITY=12
+const SKU_ELIGIBILITY_RESULT=13
+
+_payload(kind uint,data str,validated bool=false) bool uses alloc:
+ if kind in PONG,DEFERRED_UPDATE,PREMIUM_REQUIRED,LAUNCH_ACTIVITY: return data==""
+ if kind==DEFERRED:
+  if data=="": return true
+  it=json.obj_iter(data)
+  if pair=it.next():
+   if pair.0!="flags"||!(pair.1 in "0","64")||it.next()!=none: return false
+  return it.ok()
+ if kind in MESSAGE,UPDATE: return str.starts_with(str.trim_left(data),"{")&&(validated||json.validate(data))
+ if kind==SUGGESTIONS: return fields.choices(json.obj_get(data,"choices") ??"")
+ if kind==SKU_ELIGIBILITY_RESULT:
+  eligible=json.obj_get(data,"eligible") else return false
+  if !(eligible in "true","false"): return false
+  reason=json.obj_get(data,"ineligible_reason") ??"null"
+  if !(reason in "null","0","1","2"): return false
+  description=json.obj_get(data,"ineligible_reason_description") ??"null"
+  return description=="null"||fields.text(data,"ineligible_reason_description",0,255)
+ if kind==MODAL:
+  if !fields.text(data,"custom_id",1,100)||!fields.text(data,"title",1,45): return false
+  items=json.obj_get(data,"components") else return false
+  return components.valid_modal(items)
+ false
+
+struct _Response: kind,data str
+
+/// Check response type compatibility and the top-level payload before returning an HTTP response.
+valid_response(interaction_kind uint,response str) bool uses alloc:
+ frame=fields.read<_Response>(response) else return false
+ kind=str.parse_u64_strict(frame.kind) !_: return false
+ if interaction_kind==PING: return kind==PONG&&frame.data==""
+ if interaction_kind==SKU_PURCHASE_ELIGIBILITY:
+  if kind!=SKU_ELIGIBILITY_RESULT: return false
+ elif interaction_kind==AUTOCOMPLETE:
+  if kind!=SUGGESTIONS: return false
+ elif interaction_kind in COMMAND,COMPONENT,MODAL_SUBMIT:
+  if kind in PONG,SUGGESTIONS,SKU_ELIGIBILITY_RESULT: return false
+  if interaction_kind==COMMAND&&kind in DEFERRED_UPDATE,UPDATE: return false
+  if interaction_kind==MODAL_SUBMIT&&kind==MODAL: return false
+ else: return false
+ _payload(kind,frame.data,validated=true)
+
+_wrap(kind uint,data str="") Buf uses alloc:
+ obj=json.object(24+data.len)
+ obj.add_u64("type",kind)
+ if data!="": obj.add_raw("data",data)
+ obj.into_buf()
+
+/// Wrap an advanced payload, including messages with embeds, components, attachments or polls.
+callback(kind uint,data str="") Buf!badcallback uses alloc:
+ _payload(kind,data) else badcallback
+ _wrap(kind,data)
+
+/// Respond inline with mentions disabled, optionally visible only to the invoker.
+reply(content str,ephemeral bool=false) Buf uses alloc:
+ data=messages.text(content,ephemeral)
+ _wrap(MESSAGE,data)
+
+/// Acknowledge now and edit the original response within the token lifetime.
+deferred(ephemeral bool=false) Buf uses alloc:
+ _wrap(DEFERRED,if ephemeral: "{\"flags\":64}" else: "")
+
+/// Acknowledge a component without showing a loading state.
+deferred_update() Buf uses alloc: _wrap(DEFERRED_UPDATE)
+
+/// Edit the message containing the clicked component.
+update(content str) Buf uses alloc:
+ data=messages.text(content)
+ _wrap(UPDATE,data)
+
+/// Return up to 25 finished choice objects.
+autocomplete(choices ?const []str=none) Buf!badcallback uses alloc:
+ list=fields.list(choices,0,25) !_: fail badcallback
+ if list.len==0: return _wrap(SUGGESTIONS,"{\"choices\":[]}")
+ fields.choices(list) else badcallback
+ data=json.object()
+ data.add_raw("choices",list)
+ _wrap(SUGGESTIONS,data.finish())
+
+/// Show a modal using labels, text displays or legacy rows.
+modal(custom_id,title str,components const []str) Buf!badcallback uses alloc:
+ list=fields.list(components,1,5) !_: fail badcallback
+ data=json.object()
+ data.add_str("custom_id",custom_id)
+ data.add_str("title",title)
+ data.add_raw("components",list)
+ callback(MODAL,data.finish())?
+
+_fixture(kind uint,data str) Buf uses alloc:
+ raw=json.object()
+ raw.add_u64("type",kind)
+ raw.add_str("id","1")
+ raw.add_str("application_id","2")
+ raw.add_str("token","tok")
+ raw.add_raw("member","{\"user\":{\"id\":\"3\"}}")
+ raw.add_raw("data",data)
+ raw.into_buf()
+
+test "incoming interaction labels are distinct from response types":
+ for i,label in ["Ping","ApplicationCommand","MessageComponent","ApplicationCommandAutocomplete","ModalSubmit","SocialLayerSKUPurchaseEligibility"]:
+  assert(kind_name(i+1)==label)
+ assert(kind_name(0)==none&&kind_name(7)==none)
+
+test "ping, DM command, escaped names, target resolution and raw metadata":
+ ping=parse("{\"type\":1}")?
+ assert(ping.kind==PING&&ping.option("x")==none)
+ raw="{\"id\":\"1\",\"application_id\":\"2\",\"ty\\u0070e\":2,\"token\":\"tok\",\"user\":{\"id\":\"7\"},\"data\":{\"name\":\"gr\\u00fcße\",\"target_id\":\"7\",\"resolved\":{\"users\":{\"7\":{\"id\":\"7\"}}}}}"
+ x=parse(raw)?
+ assert(x.raw==raw&&x.name=="grüße"&&x.kind==COMMAND&&x.token=="tok")
+ assert(x.id=="1"&&x.application_id=="2"&&x.user()?=="{\"id\":\"7\"}")
+ assert(x.resolved("users","7")?==x.user()?&&x.resolved("roles","7")==none)
+
+test "nested options, autocomplete, integer precision and typed reads":
+ raw=_fixture(AUTOCOMPLETE,"{\"name\":\"edit\",\"options\":[{\"type\":2,\"name\":\"group\",\"options\":[{\"type\":1,\"name\":\"sub\",\"options\":[{\"type\":3,\"name\":\"w\\u006frd\",\"value\":\"a\\nb\",\"focused\":true},{\"type\":4,\"name\":\"n\",\"value\":-9007199254740991},{\"type\":5,\"name\":\"b\",\"value\":false},{\"type\":10,\"name\":\"d\",\"value\":2.75}]}]}]}")
+ x=parse(raw)?
+ assert(x.kind==AUTOCOMPLETE&&x.user()?=="{\"id\":\"3\"}")
+ focused=x.focused()?
+ assert(focused.name=="word"&&focused.text()?=="a\nb"&&focused.integer()==none)
+ group=x.option("group")?
+ assert(group.kind==2&&group.value=="")
+ sub=group.option("sub")?
+ word=sub.option("word")?
+ assert(word.text()?=="a\nb")
+ n=x.option("n")?
+ assert(n.integer()? ==-9007199254740991&&n.unsigned()==none)
+ b=x.option("b")?
+ assert(!b.boolean()?&&b.text()==none)
+ d=x.option("d")?
+ assert(d.number()? ==2.75&&d.integer()==none)
+ assert(x.option("w\\u006frd")==none)
+
+test "select values and resolved uploads":
+ a=_fixture(COMPONENT,"{\"component_type\":5,\"custom_id\":\"who\",\"values\":[\"1\",\"2\"]}")
+ x=parse(a)?
+ selected=x.field("who")?
+ assert(selected.kind==5&&selected.selected()?=="1"&&selected.selected(1)?=="2")
+ assert(selected.selected(2)==none&&x.field("other")==none&&x.focused()==none)
+ b=_fixture(MODAL_SUBMIT,"{\"custom_id\":\"form\",\"components\":[{\"type\":18,\"component\":{\"type\":19,\"custom_id\":\"file\",\"values\":[\"8\"]}},{\"type\":1,\"components\":[{\"type\":4,\"custom_id\":\"text\",\"value\":\"ok\"}]},{\"type\":18,\"component\":{\"type\":28,\"custom_id\":\"rgb\",\"value\":123}}],\"resolved\":{\"attachments\":{\"8\":{\"filename\":\"a\"}}}}")
+ y=parse(b)?
+ file=y.field("file")?
+ id=file.selected()?
+ assert(y.resolve(&file)?==y.resolved("attachments",id)?&&y.resolve(&file,1)==none)
+ assert(y.resolved("attachments",id)?=="{\"filename\":\"a\"}")
+ text=y.field("text")?
+ rgb=y.field("rgb")?
+ assert(text.text()?=="ok"&&rgb.unsigned()?==123&&y.field("unknown")==none)
+
+test "invalid envelopes and incomplete non-ping payloads":
+ for raw in ["{}","{\"type\":1}x","{\"type\":1,\"ty\\u0070e\":2}","{\"type\":6}","{\"type\":7}","{\"type\":2}","{\"type\":3,\"data\":{}}","{\"type\":2,\"data\":{},\"id\":\"1\",\"application_id\":\"2\",\"token\":\"abc\"}","{\"type\":5,\"data\":{},\"id\":\"1\",\"application_id\":\"2\",\"token\":\"abc\"}"]:
+  _=parse(raw) !badinteraction: continue
+  assert(false)
+
+test "inline and deferred replies preserve flags and disable mentions":
+ public=reply("@everyone \"\n")
+ assert(public=="{\"type\":4,\"data\":{\"content\":\"@everyone \\\"\\n\",\"allowed_mentions\":{\"parse\":[]}}}")
+ private=reply("secret",ephemeral=true)
+ assert(valid_response(COMMAND,private))
+ assert(json.obj_get(json.obj_get(private,"data")?,"flags")=="64")
+ assert(deferred()=="{\"type\":5}"&&deferred(true)=="{\"type\":5,\"data\":{\"flags\":64}}")
+ assert(deferred_update()=="{\"type\":6}")
+ edited=update("done")
+ assert(valid_response(COMPONENT,edited)&&valid_response(MODAL_SUBMIT,edited))
+ assert(!valid_response(COMMAND,edited)&&!valid_response(AUTOCOMPLETE,edited))
+ assert(valid_response(COMPONENT,"{\"type\":6}"))
+ assert(!valid_response(COMMAND,"{\"type\":6}"))
+ assert(!valid_response(COMMAND,"{\"type\":4,\"data\":{},\"data\":[]}"))
+
+test "advanced callbacks, launch, premium and deferred limits":
+ assert(valid_response(PING,"{\"type\":1}")&&!valid_response(COMMAND,"{\"type\":1}"))
+ assert(!valid_response(0,"{}")&&!valid_response(COMMAND,"{\"type\":999}"))
+ assert(callback(PONG)?=="{\"type\":1}")
+ assert(callback(LAUNCH_ACTIVITY)?=="{\"type\":12}")
+ assert(callback(PREMIUM_REQUIRED)?=="{\"type\":10}")
+ assert(callback(DEFERRED,"{\"flags\":64}")?==deferred(true))
+ advanced=callback(MESSAGE,"{\"embeds\":[{\"title\":\"ok\"}]}")?
+ assert(valid_response(COMMAND,advanced))
+ for invalid in ["[]","{\"flags\":32768}","{\"flags\":64,\"x\":1}","{\"content\":\"x\"}"]:
+  _=callback(DEFERRED,invalid) !badcallback: continue
+  assert(false)
+ for invalid in ["[]","{}x","{},\"flags\":64"]:
+  _=callback(MESSAGE,invalid) !badcallback: continue
+  assert(false)
+
+test "autocomplete enforces 25 choices and modal placement":
+ choices str[26]
+ for i..26: choices[i]="{\"name\":\"Item\",\"value\":1}"
+ results=autocomplete(choices[..25])?
+ assert(valid_response(AUTOCOMPLETE,results)&&!valid_response(COMMAND,results))
+ assert(autocomplete()?=="{\"type\":8,\"data\":{\"choices\":[]}}")
+ form=modal("report","Report",["{\"type\":18,\"label\":\"Why?\",\"component\":{\"type\":4,\"custom_id\":\"why\",\"style\":2}}"])?
+ assert(valid_response(COMMAND,form)&&valid_response(COMPONENT,form))
+ assert(!valid_response(MODAL_SUBMIT,form)&&!valid_response(PING,form))
+ for invalid in ["[]","{}","{\"type\":2}","{\"type\":18},\"custom_id\":\"evil\""]:
+  _=modal("f","Form",[invalid]) !badcallback: continue
+  assert(false)
+ _=autocomplete(choices) !badcallback: return
+ assert(false)
+
+test "OpenAPI Social SDK purchase eligibility stays separate from bot callbacks":
+ raw=_fixture(SKU_PURCHASE_ELIGIBILITY,"{}")
+ x=parse(raw)?
+ result=callback(SKU_ELIGIBILITY_RESULT,"{\"eligible\":false,\"ineligible_reason\":1,\"ineligible_reason_description\":\"Already owned\"}")?
+ assert(valid_response(x.kind,result)&&!valid_response(COMMAND,result))
+ assert(!valid_response(x.kind,"{\"type\":5}"))
+ for bad in ["{}","{\"eligible\":0}","{\"eligible\":false,\"ineligible_reason\":3}"]:
+  _=callback(SKU_ELIGIBILITY_RESULT,bad) !badcallback: continue
+  assert(false)
+
+test "installation owner, context and command target are distinct from the invoking user":
+ x=parse("{\"type\":2,\"id\":\"1\",\"application_id\":\"2\",\"token\":\"t\",\"context\":1,\"authorizing_integration_owners\":{\"0\":\"0\",\"1\":\"7\"},\"user\":{\"id\":\"7\"},\"data\":{\"type\":2,\"name\":\"Show\",\"target_id\":\"8\",\"resolved\":{\"users\":{\"8\":{\"id\":\"8\"}}}}}")?
+ assert(x.context()==BOT_DM&&x.authorizer(GUILD_INSTALL)=="0"&&x.authorizer(USER_INSTALL)=="7")
+ assert(x.authorizer(2)==none&&x.user()?!=x.target()?)
+ assert(x.target()=="{\"id\":\"8\"}")
+ raw=_fixture(COMMAND,"{\"type\":3,\"name\":\"Quote\",\"target_id\":\"10\",\"resolved\":{\"messages\":{\"10\":{\"id\":\"10\"}}}}")
+ y=parse(raw)?
+ assert(y.context()==none&&y.authorizer(GUILD_INSTALL)==none&&y.target()=="{\"id\":\"10\"}")
+
+test "command and select IDs resolve using their own type numbering":
+ command=_fixture(COMMAND,"{\"name\":\"find\",\"options\":[{\"type\":6,\"name\":\"who\",\"value\":\"1\"},{\"type\":7,\"name\":\"where\",\"value\":\"2\"},{\"type\":8,\"name\":\"role\",\"value\":\"3\"},{\"type\":3,\"name\":\"text\",\"value\":\"1\"}],\"resolved\":{\"users\":{\"1\":{\"id\":\"1\"}},\"channels\":{\"2\":{\"id\":\"2\"}},\"roles\":{\"3\":{\"id\":\"3\"}}}}")
+ x=parse(command)?
+ who=x.option("who")?
+ where=x.option("where")?
+ role=x.option("role")?
+ text=x.option("text")?
+ assert(x.resolve(&who)?==x.resolved("users","1")?&&x.resolve(&who,1)==none)
+ assert(x.resolve(&where)?==x.resolved("channels","2")?)
+ assert(x.resolve(&role)?==x.resolved("roles","3")?&&x.resolve(&text)==none)
+ selected=_fixture(COMPONENT,"{\"component_type\":7,\"custom_id\":\"target\",\"values\":[\"1\",\"3\"],\"resolved\":{\"users\":{\"1\":{\"id\":\"1\"}},\"roles\":{\"3\":{\"id\":\"3\"}}}}")
+ y=parse(selected)?
+ target=y.field("target")?
+ assert(y.resolve(&target)?==x.resolve(&who)?)
+ assert(y.resolve(&target,1)?==x.resolve(&role)?)
+ assert(y.resolve(&target,2)==none)
+ for kind in [components.USER_SELECT,components.ROLE_SELECT,components.CHANNEL_SELECT]:
+  data=json.object()
+  data.add_u64("component_type",kind)
+  data.add_str("custom_id","target")
+  data.add_raw("values","[\"1\"]")
+  data.add_raw("resolved","{\"users\":{\"1\":{}},\"roles\":{\"1\":{}},\"channels\":{\"1\":{}}}")
+  payload=_fixture(COMPONENT,data.finish())
+  z=parse(payload)?
+  first=z.field("target")?
+  assert(z.resolve(&first)=="{}")

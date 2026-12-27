@@ -1,0 +1,57 @@
+# Verification
+
+From a clean checkout with [qq 0.8.20](https://github.com/qq-core/qq/releases/tag/v0.8.20), Python 3.9+ and Git on PATH, run
+
+```sh
+sh tools/check.sh
+```
+
+This checks formatting, leak warnings, reachability, the dependency lock, strict borrows, interpreter/native agreement, the external consumer, function coverage and [source parity](coverage.md). Tests use loopback sockets for TLS and signed HTTP and never need a Discord token. The reference checks fetch pinned public files. To run locally with existing copies, pass a directory containing the three pinned Git checkouts named `discordgo`, `discord-api-docs` and `discord-api-spec`, plus `ucd/UnicodeData.txt` and `ucd/Scripts.txt` from the [Unicode 18.0 data files](https://www.unicode.org/Public/18.0.0/ucd/).
+
+| Focus | Command |
+| --- | --- |
+| Iterate on a file | `qq t -t interp --strict-borrows src/messages.qq` |
+| Compare complete backends | `qq d src tests examples` |
+| Verify documentation in an external project | `python3 tools/consumer.py` |
+| Verify a Git revision | `python3 tools/consumer.py github.com/a1eksis/qqcord@REV` |
+| Measure native QQ function entries | `python3 tools/coverage.py` |
+| Check generated bindings | `python3 tools/routes.py --check` |
+| Check command name characters | `python3 tools/names.py --check` |
+| Check the written reference | `python3 tools/parity.py` |
+| Audit DiscordGo migration entries | `python3 tools/discordgo.py` |
+| Benchmark local replay | [Performance](performance.md) |
+| Verify UDP and DAVE | [Voice](voice.md#check-locally) |
+
+`qq test` with no arguments checks the package source. Pass `tests` and `examples` explicitly to include generated contracts and example fixtures. The live programs only run when you invoke their entry points.
+
+## Live checks
+
+Read public resources and disconnect before Gateway Identify with
+
+```sh
+qq run -t native tests/live.qq
+qq run -t native src/_gateway_live.qq
+qq run -t native src/_gateway_live.qq -- zlib-stream
+```
+
+For a dedicated test bot and guild, compile the checks first. Pass environment variables only to the binaries you intend to run. Use one Gateway test at a time.
+
+```sh
+mkdir -p build
+qq build -t native -o build/read tests/live_bot.qq
+qq build -t native -o build/messages tests/live_messages.qq
+qq build -t native -o build/commands tests/live_commands.qq
+```
+
+Set `DISCORD_TOKEN` and `DISCORD_GUILD_ID`. For the two write tests set `DISCORD_CHANNEL_ID` to an ordinary test text channel in that guild.
+
+| Program | Scope |
+| --- | --- |
+| `build/read` | Read bot, app, guild, Gateway metadata and optional channel. Check READY, guild shard assignment and cache population. |
+| `build/messages` | Send a test embed with a text attachment, download it, edit the message, add/list/remove a reaction and delete the test message. Verify five matching Gateway events over zlib-stream. |
+| `build/commands` | Check app and command metadata, create a unique guild command, read and edit it. Run the printed command and click Confirm in its private reply within ten minutes. The test removes its own command. Requires Gateway delivery. |
+| [Voice probe](voice.md) | Join muted and deafened, negotiate Voice Gateway and UDP, then leave. No audio is sent. |
+
+Pass `payload` or `zlib-stream` to `build/read` to check each Gateway compression mode. Omit the argument for plain JSON.
+
+The write checks validate the target guild and attempt cleanup even on error. Forced termination or network failure can leave the test object behind. The commands test avoids bulk registration. Run it in an isolated guild with no concurrent command deployment. The messages test needs view, send, embed, attach, reaction and history permissions.

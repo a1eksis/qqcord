@@ -1,0 +1,283 @@
+/// Deterministic Voice Gateway fixtures. Cryptographic RTP operations use the SDK.
+
+import std/bytes
+import std/os
+import std/str
+import std/ws
+import _voice_media as audio
+import voice
+import _voice_join: number
+import _voice_rtp as rtp
+import _gateway_ws as wss
+
+struct _Media:
+ host,packet Buf
+ port,wait,received,recognized,prepared,activated uint
+ result int
+ welcome,fail_crypto bool
+
+_Media.udp_connect(address str,p uint) bool uses alloc:
+ host.push(address)
+ port=p
+ true
+
+_Media.udp_send(data str) bool uses alloc:
+ packet.clear()
+ packet.push(data)
+ true
+
+_Media.udp_receive(out bytes,delay uint) int:
+ wait=delay
+ received+=1
+ if packet.len==0: return 0
+ n=bytes.copy_slice(out,packet)
+ if n==74&&bytes.read_u16_be(out,0)==1:
+  bytes.write_u16_be(out,0,2)
+  _=bytes.copy_slice(out[8..],"192.0.2.1")
+  bytes.write_u16_be(out,72,6543)
+ n as int
+
+_Media.recognize(user uint,connected bool) bool:
+ recognized=if connected: user else: 0
+ true
+_Media.key_package(user,channel,ssrc uint) ?Buf uses alloc:
+ if fail_crypto: return none
+ f"{user}.{channel}.{ssrc}"
+_Media.external_sender(data str) bool: data=="sender"
+_Media.proposals(data str) ?Buf uses alloc:
+ if fail_crypto: return none
+ str.buf_from(data)
+_Media.prepare(tid uint,is_welcome bool,data str) int:
+ prepared=tid
+ welcome=is_welcome
+ result
+_Media.activate(tid uint) bool:
+ activated=tid
+ prepared==tid
+// A stand-in for the DAVE v1 trailer. Real MLS and DAVE are exercised in voice_native.
+const _TRAILER="placeholder\xfa\xfa"
+_Media.encrypt(opus str,out bytes) uint:
+ n=bytes.copy_slice(out,opus)
+ if fail_crypto: return n
+ n+bytes.copy_slice(out[n..],_TRAILER)
+_Media.decrypt(user uint,data str,out bytes) uint:
+ if fail_crypto||!str.ends_with(data,_TRAILER): return 0
+ bytes.copy_slice(out,data[..data.len-_TRAILER.len])
+
+struct _Socket: op byte,body Buf,count uint
+_Socket.send(kind byte,data str)!net|rand|badws uses alloc:
+ count+=1
+ op=kind
+ body.clear()
+ body.push(data)
+
+const _READY="{\"ssrc\":42,\"ip\":\"198.51.100.1\",\"port\":4321,\"modes\":[\"aead_xchacha20_poly1305_rtpsize\"]}"
+const _SESSION="{\"mode\":\"aead_xchacha20_poly1305_rtpsize\",\"secret_key\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],\"dave_protocol_version\":1}"
+const _SPEAK="{\"ssrc\":42,\"user_id\":\"4\",\"speaking\":5}"
+
+test "discovery, DAVE initialization, send, receive and filter":
+ media=_Media{result=1}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2)
+ assert(stream.text(&socket,2,_READY,0)?==none)
+ assert(media.host.as_str()=="198.51.100.1"&&media.port==4321&&media.wait==5000)
+ assert(media.packet.len==74&&bytes.read_u16_be(media.packet,2)==70)
+ assert(number(socket.body,"op")?==1&&str.contains(socket.body,"192.0.2.1"))
+ assert(stream.binary(&socket,25,"sender")?==none)
+ assert(stream.text(&socket,11,"{\"user_ids\":[\"3\",\"4\"]}",1)?==none)
+ assert(media.recognized==4)
+ assert(stream.text(&socket,4,_SESSION,2)?==none)
+ assert(socket.op==ws.OP_BIN&&socket.body.as_str()=="\x1a3.2.42")
+ assert(!stream.ready)
+ assert(stream.binary(&socket,27,"proposals")?==none)
+ assert(socket.op==ws.OP_BIN&&socket.body.as_str()=="\x1cproposals")
+ assert(stream.binary(&socket,30,"\x00\x04welcome")?==none)
+ assert(media.welcome&&media.prepared==4&&number(socket.body,"op")?==23)
+ match stream.text(&socket,22,"{\"transition_id\":4}",3)? ?:
+  .ready: assert(stream.ready&&media.activated==4)
+  _: assert(false)
+ stream.send(&socket,rtp.SILENCE,960)?
+ assert(stream.active()&&number(socket.body,"op")?==5)
+ assert(stream.receive(0)?==none)
+ match stream.text(&socket,5,_SPEAK,4)? ?:
+  .speaking(info): assert(info.user_id==4&&info.ssrc==42&&info.speaking==5)
+  _: assert(false)
+ match stream.receive(20)? ?:
+  .opus(packet): assert(packet.user_id==4&&packet.opus.as_str()==rtp.SILENCE)
+  _: assert(false)
+ stream.media.fail_crypto=true
+ refused=false
+ stream.send(&socket,"abc",960) catch {dave: refused=true}?
+ assert(refused)
+ stream.speaking(&socket,0)?
+ assert(!stream.active())
+ stream.wants(&socket,true,[42])?
+ assert(number(socket.body,"op")?==15&&str.contains(socket.body,"\"42\":0"))
+ stream.wants(&socket,false,[42])?
+ assert(str.contains(socket.body,"\"any\":0")&&str.contains(socket.body,"\"42\":100"))
+ assert(stream.text(&socket,13,"{\"user_id\":\"4\"}",8)?==none)
+ assert(media.recognized==0&&stream.receive(0)?==none)
+ stream.keepalive(4999)?
+ assert(media.packet.len>8)
+ stream.keepalive(5000)?
+ assert(media.packet.len==8&&bytes.read_u64_le(media.packet,0)==0)
+
+_Socket.read(delay int) ?(byte,Buf)!net|rand|badws uses alloc:
+ if body.len==0: return none
+ (op,body.take())
+
+test "heartbeat acknowledges the last numbered text or binary message and times out on missed ACK":
+ media=_Media{}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2)
+ stream.selected=true
+ control=voice.Control<_Media>{stream=stream seq=-1}
+ hello="{\"op\":8,\"d\":{\"heartbeat_interval\":1000,\"v\":8}}"
+ assert(control.dispatch(&socket,ws.OP_TEXT,hello,1000)?==none)
+ assert(control.dispatch(&socket,ws.OP_TEXT,"{\"op\":99,\"d\":{},\"seq\":65535}",1100)?==none)
+ control.tick(&socket,2000)?
+ assert(number(socket.body,"op")?==3)
+ assert(str.contains(socket.body,"\"seq_ack\":65535"))
+ assert(control.dispatch(&socket,ws.OP_TEXT,"{\"op\":6,\"d\":{\"t\":2000}}",2010)?==none)
+ assert(control.dispatch(&socket,ws.OP_BIN,"\x00\x00\x19sender",2100)?==none)
+ control.tick(&socket,3000)?
+ assert(str.contains(socket.body,"\"seq_ack\":0"))
+ assert(control.dispatch(&socket,ws.OP_TEXT,"{\"op\":6,\"d\":{\"t\":2000}}",3100)?==none)
+ control.tick(&socket,4000) catch {timeout: return}?
+ assert(false)
+
+test "resume keeps UDP state and close codes tell callers when to retry":
+ media=_Media{}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2)
+ stream.selected=true
+ control=voice.Control<_Media>{stream=stream seq=16}
+ match control.dispatch(&socket,ws.OP_CLOSE,"\x0f\xaf",0)? ?:
+  .closed(code): assert(code==4015&&voice.can_resume(code))
+  _: assert(false)
+ for code in [1000,4006,4009,4014,4017,4021,4022]: assert(!voice.can_resume(code))
+ control.reconnect(1)
+ match control.dispatch(&socket,ws.OP_TEXT,"{\"op\":9,\"d\":null}",2)? ?:
+  .resumed: assert(control.seq==16&&control.stream.selected)
+  _: assert(false)
+ _=control.dispatch(&socket,ws.OP_CLOSE,"\x0f\xaf",3)?
+ call=voice.session(voice.join("1","2","3")?,wss.Socket{},control)
+ call.finish()?
+ call.resume() catch {notready: return}?
+ assert(false)
+
+test "poll drives both transports":
+ media=_Media{}
+ socket=_Socket{op=ws.OP_TEXT body=f"{{\"op\":5,\"d\":{_SPEAK}}}"}
+ stream=audio.new_stream(&media,3,2)
+ control=voice.Control<_Media>{stream=stream seq=-1}
+ _=control.dispatch(&socket,ws.OP_TEXT,"{\"op\":8,\"d\":{\"heartbeat_interval\":1000}}",os.now_ns()/1_000_000)?
+ control.stream.selected=true
+ control.stream.ready=true
+ match control.poll(&socket,0)? ?:
+  .speaking(info): assert(info.user_id==4&&info.ssrc==42)
+  _: assert(false)
+ assert(control.poll(&socket,0)?==none)
+ assert(media.received==1)
+
+test "an incomplete join cannot open a socket":
+ media=_Media{}
+ pending=voice.join("1","2","3")?
+ _=voice.connect(pending,&media) catch {badvoice: return}?
+ assert(false)
+
+test "regular voice fails closed when DAVE is unavailable":
+ media=_Media{}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2)
+ _=stream.text(&socket,2,_READY,0)?
+ no_dave=str.replace_all(_SESSION,"version\":1","version\":0")
+ _=stream.text(&socket,4,no_dave,1) catch {dave: return}?
+ assert(false)
+
+test "a Stage channel can opt into transport-only Opus":
+ media=_Media{fail_crypto=true}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2,stage=true)
+ _=stream.text(&socket,2,_READY,0)?
+ no_dave=str.replace_all(_SESSION,"version\":1","version\":0")
+ _=stream.text(&socket,4,no_dave,1)?
+ assert(stream.ready)
+ _=stream.text(&socket,5,_SPEAK,2)?
+ stream.send(&socket,"abc",480)?
+ match stream.receive(0)? ?:
+  .opus(packet): assert(packet.opus.as_str()=="abc")
+  _: assert(false)
+ // A replacement speaker inherits the SSRC. A late leave must not evict them.
+ _=stream.text(&socket,5,"{\"ssrc\":42,\"user_id\":\"5\",\"speaking\":1}",3)?
+ _=stream.text(&socket,13,"{\"user_id\":\"4\"}",4)?
+ stream.send(&socket,"def",480)?
+ match stream.receive(0)? ?:
+  .opus(packet): assert(packet.user_id==5&&packet.opus.as_str()=="def")
+  _: assert(false)
+ _=stream.text(&socket,5,"{\"ssrc\":43,\"user_id\":\"5\",\"speaking\":1}",5)?
+ assert(stream.receive(0)?==none)
+ _=stream.text(&socket,2,_READY,6) catch {badvoice: return}?
+ assert(false)
+
+test "DAVE ignores stale commits, recovers invalid ones and executes immediate transitions":
+ media=_Media{}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2)
+ _=stream.text(&socket,2,_READY,0)?
+ _=stream.text(&socket,4,_SESSION,1)?
+ n=socket.count
+ assert(stream.binary(&socket,29,"\x00\x02ignored")?==none)
+ assert(socket.count==n&&!media.welcome)
+ stream.media.result=-1
+ assert(stream.binary(&socket,29,"\x00\x03invalid")?==none)
+ assert(socket.count==n+2&&!stream.ready&&socket.body.as_str()=="\x1a3.2.42")
+ stream.media.result=1
+ match stream.binary(&socket,29,"\x00\x00accepted")? ?:
+  .ready: assert(stream.ready)
+  _: assert(false)
+ assert(stream.binary(&socket,29,"\x00\x00new")?==none)
+ _=stream.text(&socket,24,"{\"epoch\":2,\"protocol_version\":1}",2)?
+ assert(stream.ready)
+ _=stream.text(&socket,24,"{\"epoch\":\"1\",\"protocol_version\":1}",3)?
+ assert(!stream.ready)
+ _=stream.text(&socket,21,"{\"transition_id\":0,\"protocol_version\":1}",4)?
+ _=stream.text(&socket,21,"{\"transition_id\":5,\"protocol_version\":0}",5) catch {dave: return}?
+ assert(false)
+
+test "UDP negotiation can succeed in an empty channel before DAVE has peers":
+ media=_Media{}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2)
+ _=stream.text(&socket,2,_READY,0)?
+ assert(!stream.selected)
+ _=stream.text(&socket,4,_SESSION,1)?
+ control=voice.Control<_Media>{stream=stream seq=2}
+ call=voice.session(voice.join("1","2","3")?,wss.Socket{},control)
+ assert(call.selected()&&!call.ready())
+ call.send(rtp.SILENCE) catch {notready: return}?
+ assert(false)
+
+test "closed session rejects media operations, tolerates repeated finish and requires a fresh join":
+ media=_Media{}
+ socket=_Socket{}
+ stream=audio.new_stream(&media,3,2)
+ stream.selected=true
+ stream.ready=true
+ control=voice.Control<_Media>{stream=stream seq=55}
+ match control.dispatch(&socket,ws.OP_CLOSE,"\x03\xe8",1)? ?:
+  .closed(code): assert(code==1000)
+  _: assert(false)
+ call=voice.session(voice.join("1","2","3")?,wss.Socket{},control)
+ assert(!call.selected()&&!call.ready())
+ failed=0
+ call.speaking() catch {notready: failed+=1}?
+ call.wants(false,[42]) catch {notready: failed+=1}?
+ call.send(rtp.SILENCE) catch {notready: failed+=1}?
+ _=call.poll() catch {notready: failed+=1}?
+ call.resume() catch {notready: failed+=1}?
+ assert(failed==5)
+ call.stop()?
+ call.finish()?
+ call.finish()?
+ assert(media.packet.len==0&&media.received==0)

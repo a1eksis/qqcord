@@ -1,0 +1,26 @@
+import _gateway_codec as codec
+import _gateway_session as protocol
+import _gateway_ws as wss
+import std/os
+import std/ws
+
+main()!net|badcert|rand|badws|badgateway|nohello|usage uses alloc io net:
+ mode=os.arg_at(1)??""
+ stream=mode=="zlib-stream"
+ stream||mode=="" else usage
+ sock=wss.open("gateway.discord.gg",protocol.path(stream))?
+ decoder codec.Stream
+ for _..8:
+  op,raw=sock.read(2500)? else continue
+  if stream:
+   op==ws.OP_BIN else nohello
+   decoded=decoder.push(raw)? else continue
+   raw=decoded
+  else: op==ws.OP_TEXT else nohello
+  packet=codec.parse(raw)?
+  packet.op==10 else nohello
+  if stream: puts("Discord Gateway v10 zlib-stream HELLO verified")
+  else: puts("Discord Gateway v10 HELLO verified")
+  sock.finish()
+  return
+ fail nohello

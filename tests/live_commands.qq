@@ -1,0 +1,100 @@
+/// Opt-in. Register a fresh guild command, invoke it in the chosen channel and click the button.
+import src/commands
+import src/components
+import src/gateway
+import src/interactions as ix
+import src/rest
+import tests/_live as live
+import src/routes
+import src/snowflake
+import std/context
+import std/io
+import std/json
+import std/os
+import std/time
+
+type Error=rest.Error|gateway.Error|api|unexpected|badcomponent|badcallback|badcommand|config
+
+_prompt(id str) Buf!badcomponent|badcallback uses alloc:
+ button=components.button(id,"Confirm",components.PRIMARY)?
+ row=components.row([button.finish()])?
+ msg=components.message([row.finish()],ephemeral=true,legacy_content="qqcord received your command. Click Confirm to test the button.")?
+ ix.callback(ix.MESSAGE,msg)?
+
+_run(bot *rest.Client,token,app,guild,channel,name,id str)!Error uses alloc io net sync:
+ prompt=_prompt(id)?
+ done=ix.callback(ix.UPDATE,"{\"content\":\"✓ qqcord received both interactions.\",\"components\":[],\"allowed_mentions\":{\"parse\":[]}}")?
+ guard=context.with_timeout(none,time.from_sec(600))
+ sent=false
+ verified=false
+ gateway.run(token,.{},|_,event|{
+  if event.name()=="READY" {io.eprintln(f"Ready for /{name}")}
+  if event.name()!="INTERACTION_CREATE" {return true}
+  raw=event.data()
+  if !live.matches(raw,"guild_id",guild)||!live.matches(raw,"channel_id",channel) {return true}
+  x=ix.parse(raw) !_: return false
+  if x.application_id.as_str()!=app {return true}
+  slash=x.kind==ix.COMMAND&&live.matches(x.data(),"id",id)
+  click=sent&&x.kind==ix.COMPONENT&&x.custom_id.as_str()==id
+  if !slash&&!click {return true}
+  reply=if slash: prompt.as_str() else: done.as_str()
+  if !ix.valid_response(x.kind,reply) {return false}
+  _=live.call(bot,routes.create_interaction_response(x.id,x.token),reply) !_: return false
+  if slash {
+   sent=true
+   io.eprintln("Command acknowledged privately")
+   return true
+  }
+  verified=true
+  io.eprintln("Button acknowledged and original message updated")
+  false
+ },&guard)?
+ verified else unexpected
+
+main()!Error uses alloc io net sync:
+ token=os.env("DISCORD_TOKEN") else config
+ guild=os.env("DISCORD_GUILD_ID") else config
+ channel=os.env("DISCORD_CHANNEL_ID") else config
+ snowflake.valid(guild)&&snowflake.valid(channel) else config
+ bot=rest.bot(token)?
+ app_data=live.call(&bot,routes.get_my_application())?
+ app=json.obj_get_str(app_data,"id") else unexpected
+ (json.obj_get(app_data,"interactions_endpoint_url")??"null") in "null","\"\"" else config
+ info=live.call(&bot,routes.get_channel(channel))?
+ live.matches(info,"guild_id",guild) else config
+ global=live.call(&bot,routes.list_application_commands(app))?
+ local=live.call(&bot,routes.list_guild_application_commands(app,guild))?
+ permissions=live.call(&bot,routes.list_guild_application_command_permissions(app,guild))?
+ json.arr_len(permissions)!=none else unexpected
+ io.eprintln("Application, channel, global and guild commands and permissions verified")
+ name=f"qqcord-{os.now_ns()%1000000}"
+ for entries in [global.as_str(),local.as_str()]:
+  it=json.arr_iter(entries)
+  while item=it.next(): !live.matches(item,"name",name) else unexpected
+  it.ok() else unexpected
+ spec=commands.slash(name,"Temporary qqcord interaction test")?
+ created=live.call(&bot,routes.create_guild_application_command(app,guild),spec)?
+ id=json.obj_get_str(created,"id") else unexpected
+ live.matches(created,"name",name)&&live.matches(created,"guild_id",guild)&&live.matches(created,"application_id",app) else unexpected
+ removed=false
+ defer {
+  if !removed {
+   _=live.call(&bot,routes.delete_guild_application_command(app,guild,id)) !_: io.eprintln(f"Cleanup failed for /{name}")
+  }
+ }
+ check=live.call(&bot,routes.get_guild_application_command(app,guild,id))?
+ live.matches(check,"name",name) else unexpected
+ edited=live.call(&bot,routes.update_guild_application_command(app,guild,id),"{\"description\":\"Verify qqcord command and button callbacks\"}")?
+ live.matches(edited,"description","Verify qqcord command and button callbacks") else unexpected
+ _run(&bot,token,app,guild,channel,name,id)?
+ _=live.call(&bot,routes.delete_guild_application_command(app,guild,id))?
+ removed=true
+ puts("Removed the temporary guild command")
+
+test "only the requested command produces a valid ephemeral prompt":
+ prompt=_prompt("42")?
+ assert(ix.valid_response(ix.COMMAND,prompt))
+ msg=json.obj_get(prompt,"data")?
+ assert(json.obj_get(msg,"flags")=="64")
+ assert(live.matches("{\"id\":\"42\"}","id","42"))
+ assert(!live.matches("{}","id","42"))

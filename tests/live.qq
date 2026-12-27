@@ -1,0 +1,22 @@
+/// Optional network smoke test. Never sends authentication or mutates a resource.
+import src/cdn
+import src/rest
+import src/routes
+import std/json
+import std/png
+
+main()!rest.Error|api|unexpected|cdn.Error|png.PngErr uses io alloc net sync:
+ client=rest.anonymous()
+ for _..2:
+  resp=client.request(routes.get_gateway())?
+  rest.check(&resp)?
+  url=json.obj_get_str(resp.body(),"url") else unexpected
+  url.as_str()=="wss://gateway.discord.gg" else unexpected
+ puts("Discord REST v10 gateway discovery verified")
+ profile=cdn.profile("{\"id\":\"1\",\"discriminator\":\"0\"}")?
+ avatar=profile.avatar()?
+ resp=cdn.fetch(avatar,max_body=1024*1024)?
+ rest.check(&resp)?
+ image=cdn.decode_png(resp.body(),1024*1024)?
+ image.w==image.h&&image.w>0 else unexpected
+ puts("Discord CDN avatar and PNG decode verified")

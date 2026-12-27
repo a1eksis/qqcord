@@ -1,0 +1,102 @@
+# Voice
+
+`qqcord/voice` handles [Voice Gateway v8](https://docs.discord.com/developers/topics/voice-connections), UDP discovery, authenticated RTP and [DAVE](https://daveprotocol.com/) transitions. Audio is stereo Opus at 48 kHz. Bring an encoder or decoder for PCM.
+
+The optional [voice_native](../voice_native) package provides POSIX UDP and Discord's libdave C API. The main package has no native dependencies or unsafe grants. The driver targets macOS and Linux and uses QQ 0.8.20's native backend. It installs a process-wide quiet log sink for libdave because the default sink prints MLS traffic.
+
+## Build the driver dependency
+
+From this checkout, build [Discord's libdave](https://github.com/discord/libdave/tree/b5463c443df74db75a713c775b09a847621e6d62/cpp) with a C++ toolchain, CMake, Make and vcpkg. This build includes Discord's test sender for offline interoperability checks. An existing compatible shared library and headers also work for the bot.
+
+```sh
+git clone https://github.com/discord/libdave.git ../libdave
+dave="$(cd ../libdave/cpp && pwd)"
+git -C "$dave" checkout b5463c443df74db75a713c775b09a847621e6d62
+git -C "$dave" submodule update --init --recursive
+(
+  cd "$dave" && ./vcpkg/bootstrap-vcpkg.sh &&
+  make dev-shared BUILD_TYPE=Release &&
+  cmake --build build --target external_sender
+)
+lib="$dave/build"
+fixture="$lib/test/capi"
+export CPATH="$dave/includes"
+export LD_LIBRARY_PATH="$lib:$fixture"
+export DYLD_LIBRARY_PATH="$lib:$fixture"
+```
+
+## Check locally
+
+No Discord account or saved keys are needed. The first suite tests negotiation, packet vectors, heartbeat, resume and errors with in-memory transports. The native integration test creates a two-user MLS group with Discord's external sender. It exchanges key packages, commit and welcome messages, encrypts and decrypts Opus, then checks replay rejection and membership changes.
+
+```sh
+qq d src/voice.qq src/_voice*.qq
+(
+  cd voice_native &&
+  qq test -t native -L "$lib" src/lib.qq &&
+  qq test -t native -L "$lib" -L "$fixture" -l external_sender tests/interop.qq
+)
+python3 tools/coverage.py --voice "$lib" "$fixture"
+```
+
+For the full [loopback test](../voice_native/tests/loopback.sh), also install Node.js and the OpenSSL command-line tools. The test only binds to loopback. Run this from the repository root.
+
+```sh
+sh voice_native/tests/loopback.sh "$lib" "$fixture"
+```
+
+The script builds a temporary application against both packages and generates a one-day local CA and server certificate. Only the WebSocket dial address in the temporary copy changes to `127.0.0.1`. Certificate and hostname checks stay enabled. Two QQ clients perform UDP discovery, establish DAVE, exchange encrypted Opus, acknowledge heartbeats and resume. The relay checks all 24 outgoing packets and counter continuity. The script removes the temporary project and keys on exit.
+
+## Use with the package manager
+
+For an application next to this checkout, add the following to `qq.toml`. If you already installed `qqcord` from Git, keep its pinned dependency and add only the local driver and its grants.
+
+```toml
+[deps]
+qqcord = { path = "../qqcord" }
+voice_native = { path = "../qqcord/voice_native" }
+
+[allow-unsafe]
+voice_native = ["extern", "trust", "mem"]
+```
+
+Import `qqcord/voice` and `voice_native/lib as native`. Run `qq sync` and `qq pkg-verify`, review the lockfile and build with `qq build -t native -L "$lib" -o bot`. QQ compiles the driver's C source. Deploy libdave alongside the bot or install it in the runtime's library search path. The test sender is only used for verification.
+
+## Join, send and receive
+
+The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with a temporary CA for the test. For Discord, omit the third argument to `voice.connect` and use the default trust store.
+
+1. Enable `intents.GUILD_VOICE_STATES`. Start `pending=voice.join(guild,channel,user)?` using decimal strings and the bot's own user ID from `READY.user.id`. Call `conn.voice(guild,channel)?` on the main Gateway.
+2. Feed `pending.update(event.name(),event.data())?` until both matching dispatches arrive. A null endpoint waits for the replacement. On `left` the bot left or moved. Use fresh credentials on every join or move. Never log voice events, tokens or session keys.
+3. Pass `pending.take()` to a worker while the main Gateway keeps accepting events. On that worker, create `driver=native.media()?` and `call=voice.connect(request,&driver)?`. Each call borrows one driver. Only set `stage=true` for a Stage channel that permits transport encryption alone. Ordinary channels require DAVE v1.
+4. Keep calling `call.poll()?`, including during silence. A default poll waits up to 20 ms for new data. `none` means keep polling. `call.selected()` confirms WebSocket negotiation, UDP discovery and the transport key. In an empty channel this can happen before a peer joins. Wait for `.ready` or `call.ready()` before sending. Read `.speaking(info)` for SSRCs and `.opus(packet)` for owned audio, user ID, SSRC, sequence and timestamp. `call.wants(false,[ssrc])?` asks the server for only that source. Each update replaces the previous filter.
+5. Pace `call.send(opus)?` at 20 ms per frame by default. For other frame lengths, pass the sample count per channel, one of `120`, `240`, `480`, `960`, `1920` or `2880`. The first packet sets the microphone flag. `call.stop()?` sends five paced silence frames and clears speaking. Poll between transmissions.
+6. On network loss after selection or a `.closed(code)` accepted by `voice.can_resume(code)`, retry `call.resume()?` with backoff and poll for `.resumed`. An expired session or `rekey` requires a fresh join. See [voice close codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes#voice).
+7. End with `call.finish()?` and `conn.voice(guild,"")?`. Finishing also discards the transport key and join credentials, even after a resumable close. Keep the main Gateway running until the leave is sent. Drop the driver after the call to release its UDP socket and libdave state.
+
+## Supply a custom driver
+
+`voice.connect` accepts a pointer to any QQ type with the following methods. The [native driver](../voice_native/src/lib.qq) shows the complete signatures. Each method runs synchronously on the call worker. Treat the driver as trusted code. It owns the UDP socket and DAVE secrets and handles plaintext Opus. Never retain a borrowed input or output slice after returning.
+
+| Methods | Contract |
+| --- | --- |
+| `udp_connect(host,port)`, `udp_send(datagram)` | Connect to the negotiated numeric address and accept datagrams only from that peer. Return `true` for success. |
+| `udp_receive(out,wait_ms)` | Write one datagram into `out` and return its length as `int`. Return zero on timeout and a negative value on failure. A zero wait polls immediately. Fill the buffer on truncation so the extra guard byte detects oversized packets. |
+| `recognize(user,connected)`, `external_sender(data)` | Update the recognized user set or install the MLS external sender. Either may arrive before the first key package. Return `true` for success. |
+| `key_package(user,channel,ssrc)`, `proposals(data)` | Return an owned `?Buf` containing a fresh MLS key package or a commit with optional welcome. An empty proposal response sends nothing. Return `none` on failure. |
+| `prepare(transition,welcome,data)`, `activate(transition)` | Prepare receiver keys and stage the sender key. Return `1` for success, `0` to ignore a commit or `-1` to rejoin. Activate the staged key only for its matching transition and return `true` on success. |
+| `encrypt(opus,out)`, `decrypt(user,packet,out)` | Use a compliant DAVE implementation. Write the encrypted frame or authenticated Opus to `out` and return its byte count as `uint`, or zero on failure. QQ handles the outer RTP encryption. |
+
+## Probe a real channel
+
+[examples/voice.qq](../examples/voice.qq) joins muted and deafened, confirms signaling and UDP negotiation, then leaves. It works in an empty channel and sends no audio. It does not check end-to-end media exchange. Set `DISCORD_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_GUILD_ID` and `DISCORD_VOICE_CHANNEL_ID` for a test guild where the bot can view and connect to the voice channel. The channel defaults to `DISCORD_CHANNEL_ID` if the voice variable is unset.
+
+For this standalone example, link the optional driver explicitly from the repository root.
+
+```sh
+out="$(mktemp -d)"
+cc -std=c11 -O2 -c voice_native/src/media.c -o "$out/media.o"
+ar rcs "$out/libvoice_native.a" "$out/media.o"
+qq build -t native -L "$out" -L "$lib" -l voice_native -l dave -o "$out/probe" examples/voice.qq
+"$out/probe"
+```

@@ -1,0 +1,35 @@
+/// Keep Discord IDs as decimal strings at the wire boundary.
+import std/str
+
+const EPOCH_MS=1420070400000
+
+/// Object IDs are nonzero. Pagination cursors may separately use "0".
+parse(id str) uint!badid:
+ 0<id.len<=20&&'1'<=id[0]<='9' else badid
+ str.parse_u64_strict(id) !badint: fail badid
+
+valid(id str) bool:
+ _=parse(id) !badid: return false
+ true
+
+timestamp_ms(id str) uint!badid: (parse(id)?>>22)+EPOCH_MS
+
+/// Smallest possible cursor for this millisecond, for before/after queries.
+cursor(unix_ms uint) uint!badtime:
+ delta=unix_ms-EPOCH_MS
+ delta<1<<42 else badtime
+ delta<<22
+
+test "canonical object IDs use the full unsigned range":
+ assert(valid("1")&&parse("18446744073709551615")?==0xffff_ffff_ffff_ffff)
+ for id in ["","0","01","-1","+1"," 1","1 ","1_1","1x","18446744073709551616","123456789012345678901"]:
+  assert(!valid(id))
+
+test "Discord example ID and date bounds":
+ ms=timestamp_ms("175928847299117063")?
+ assert(ms==1462015105796&&cursor(ms)?==175928847298985984)
+ assert(cursor(EPOCH_MS)?==0)
+ for t in [EPOCH_MS-1,EPOCH_MS+(1<<42)]:
+  rejected=false
+  _=cursor(t) !badtime: rejected=true
+  assert(rejected)

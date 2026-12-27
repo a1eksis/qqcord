@@ -1,0 +1,38 @@
+/// Reply to !ping in DMs. No privileged intents or public HTTP endpoint needed.
+import src/gateway
+import src/intents
+import src/rest
+import std/io
+import std/json
+import std/os
+
+_ping_channel(data str) ?Buf uses alloc:
+ if json.obj_get(data,"guild_id")!=none||json.obj_get(data,"webhook_id")!=none: return none
+ author=json.obj_get(data,"author")?
+ if json.obj_get(author,"bot")=="true": return none
+ content=json.obj_get_str(data,"content")?
+ if content!="!ping": return none
+ json.obj_get_str(data,"channel_id")
+
+main()!gateway.Error|auth uses alloc io net sync:
+ token=os.env("DISCORD_TOKEN") else badtoken
+ client=rest.bot(token)?
+ p=gateway.presence("!ping",gateway.Activity.listening)?
+ cfg=gateway.Config{intents=intents.DIRECT_MESSAGES presence=p}
+ gateway.run(token,cfg,|_,event| {
+  if event.name()=="READY" {puts("Ready for !ping in DMs")}
+  if event.name()=="MESSAGE_CREATE" {
+   if channel=_ping_channel(event.data()) {
+    _=client.send(channel,"Pong!") !_: io.eprintln("Could not send Pong")
+   }
+  }
+  true
+ })?
+
+test "only a user's direct !ping receives a response":
+ id=_ping_channel("{\"author\":{},\"content\":\"!ping\",\"channel_id\":\"7\"}")?
+ assert(id=="7")
+ assert(_ping_channel("{\"author\":{\"bot\":true},\"content\":\"!ping\",\"channel_id\":\"7\"}")==none)
+ assert(_ping_channel("{\"author\":{},\"content\":\"!ping\",\"channel_id\":\"7\",\"guild_id\":\"4\"}")==none)
+ assert(_ping_channel("{\"author\":{},\"content\":\"!ping\",\"channel_id\":\"7\",\"webhook_id\":\"3\"}")==none)
+ assert(_ping_channel("{\"author\":{},\"content\":\"!ping me\",\"channel_id\":\"7\"}")==none)

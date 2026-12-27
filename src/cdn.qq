@@ -1,0 +1,397 @@
+/// Discord CDN images, profile fallbacks and signed attachment metadata.
+import _palette
+import _wire as wire
+import snowflake
+import std/encoding
+import std/http
+import std/http: TlsDialErr
+import std/http_tls
+import std/json
+import std/png
+import std/str
+import std/url
+
+const BASE="https://cdn.discordapp.com"
+const _MEDIA="https://media.discordapp.net"
+type Error=badid|badimage|badformat|badsize|missing
+
+enum Kind:
+ guild_icon guild_splash discovery_splash guild_banner guild_tag_badge
+ user_avatar user_banner application_icon application_cover application_asset
+ store_asset team_icon role_icon event_cover group_icon
+
+_asset(hash str)!missing|badimage:
+ hash!="" else missing
+ for c in hash: str.is_alnum(c)||c=='-' else badimage
+
+// A size of zero omits the query parameter. WebP preserves animations uploaded as AVIF.
+_render(path Buf,size uint,format str,animated bool=false,extensionless bool=false) Buf!badsize|badformat uses alloc:
+ size==0||16<=size<=4096&&size&(size-1)==0 else badsize
+ if format==""&&!extensionless: format=if animated: "webp" else: "png"
+ if format!="":
+  match format:
+   "jpg"|"jpeg"|"png"|"webp"|"avif": {}
+   "gif": animated else badformat
+   _: fail badformat
+  path.push_byte('.')
+  path.push(format)
+ if size>0:
+  path.push("?size=")
+  path.push_u64(size)
+ if animated&&(format=="webp"||format=="avif"):
+  path.push(if size>0: "&animated=true" else: "?animated=true")
+ path
+
+/// Use the ID of the owning object and its image hash, or an asset ID for application assets.
+image(kind Kind,id,hash str,size uint=0,format str="") Buf!Error uses alloc:
+ snowflake.valid(id) else badid
+ _asset(hash)?
+ if kind==Kind.application_asset||kind==Kind.store_asset: snowflake.valid(hash) else badid
+ prefix=match kind:
+  .guild_icon: "icons"
+  .guild_splash: "splashes"
+  .discovery_splash: "discovery-splashes"
+  .guild_banner|.user_banner: "banners"
+  .guild_tag_badge: "guild-tag-badges"
+  .user_avatar: "avatars"
+  .application_icon|.application_cover: "app-icons"
+  .application_asset: "app-assets"
+  .store_asset: return _render(f"{BASE}/app-assets/{id}/store/{hash}",size,format,extensionless=true)?
+  .team_icon: "team-icons"
+  .role_icon: "role-icons"
+  .event_cover: "guild-events"
+  .group_icon: "channel-icons"
+ animated=str.starts_with(hash,"a_")&&(kind in Kind.guild_icon,Kind.guild_banner,Kind.user_banner,Kind.user_avatar)
+ _render(f"{BASE}/{prefix}/{id}/{hash}",size,format,animated)?
+
+/// Use the emoji's animated field to select a moving rendition.
+emoji(id str,size uint=0,animated bool=false,format str="webp") Buf!Error uses alloc:
+ snowflake.valid(id) else badid
+ _render(f"{BASE}/emojis/{id}",size,format,animated)?
+
+decoration(asset str,size uint=0,format str="") Buf!Error uses alloc:
+ _asset(asset)?
+ _render(f"{BASE}/avatar-decoration-presets/{asset}",size,format)?
+
+achievement(application_id,achievement_id,hash str,size uint=0,format str="") Buf!Error uses alloc:
+ snowflake.valid(application_id)&&snowflake.valid(achievement_id) else badid
+ _asset(hash)?
+ _render(f"{BASE}/app-assets/{application_id}/achievements/{achievement_id}/icons/{hash}",size,format)?
+
+pack_banner(asset_id str,size uint=0,format str="png") Buf!Error uses alloc:
+ image(Kind.store_asset,"710982414301790216",asset_id,size,format)?
+
+/// Pass the sticker's numeric format_type. PNG and APNG share the .png endpoint.
+sticker(id str,format_type uint) Buf!badid|badformat uses alloc:
+ snowflake.valid(id) else badid
+ match format_type:
+  1|2: f"{BASE}/stickers/{id}.png"
+  3: f"{BASE}/stickers/{id}.json"
+  4: f"{_MEDIA}/stickers/{id}.gif"
+  _: fail badformat
+
+/// Migrated usernames use the snowflake timestamp. Legacy names use the discriminator.
+default_index(user_id str,discriminator str="0") uint!badid:
+ id=snowflake.parse(user_id)?
+ if discriminator==""||discriminator=="0": return (id>>22)%6
+ discriminator.len<=4 else badid
+ n=str.parse_u64_strict(discriminator) !badint: fail badid
+ n%5
+
+/// Borrows the user and optional member JSON. Can also be initialized directly with hashes.
+struct Profile:
+ user_id,discriminator,avatar_hash,banner_hash str
+ guild_id,member_avatar,member_banner str
+
+_text(raw str) str!badimage:
+ if raw==""||raw=="null": return ""
+ wire.unquote(raw) else badimage
+
+/// Accept a User, a Member with a nested User, or both separately.
+profile(user str,member str="",guild_id str="") Profile!badid|badimage:
+ if member=="":
+  if nested=json.obj_get(user,"user"):
+   member=user
+   user=nested
+ id=wire.field(user) else badid
+ avatar,banner=json.obj_get_pair(user,"avatar","banner") else badimage
+ p=Profile{user_id=id =guild_id avatar_hash=_text(avatar)? banner_hash=_text(banner)?}
+ p.discriminator=_text(json.obj_get(user,"discriminator")??"")?
+ if member!="":
+  avatar,banner=json.obj_get_pair(member,"avatar","banner") else badimage
+  if nested=json.obj_get(member,"user"): wire.field(nested)==id else badid
+  if gid=json.obj_get(member,"guild_id"):
+   group=wire.id(gid) else badid
+   guild_id==""||guild_id==group else badid
+   p.guild_id=group
+  p.member_avatar=_text(avatar)?
+  p.member_banner=_text(banner)?
+ if p.guild_id!="": snowflake.valid(p.guild_id) else badid
+ p
+
+Profile._member(prefix,hash str,size uint,format str) Buf!Error uses alloc:
+ snowflake.valid(user_id)&&snowflake.valid(guild_id) else badid
+ _asset(hash)?
+ _render(f"{BASE}/guilds/{guild_id}/users/{user_id}/{prefix}/{hash}",size,format,str.starts_with(hash,"a_"))?
+
+/// Try the guild avatar, global avatar and fixed-size default PNG, in order.
+Profile.avatar(size uint=0,format str="") Buf!Error uses alloc:
+ if member_avatar!="": return _member("avatars",member_avatar,size,format)?
+ if avatar_hash!="": return image(Kind.user_avatar,user_id,avatar_hash,size,format)?
+ index=default_index(user_id,discriminator)?
+ f"{BASE}/embed/avatars/{index}.png"
+
+/// Use the member's banner first. Returns missing if neither banner is set.
+Profile.banner(size uint=0,format str="") Buf!Error uses alloc:
+ if member_banner!="": return _member("banners",member_banner,size,format)?
+ image(Kind.user_banner,user_id,banner_hash,size,format)?
+
+/// Borrow the parameter-free URL for Discord embeds. Timestamps are Unix seconds.
+struct Attachment: embed_url str,issued_at,expires_at uint
+
+_address(address str) url.Url!badurl:
+ u=url.parse(address)?
+ u.scheme=="https"&&u.port==443&&u.path.len>1&&!str.contains(address,"#") else badurl
+ u.host=="cdn.discordapp.com"||u.host=="media.discordapp.net" else badurl
+ u
+
+_timestamp(raw str) uint!badurl:
+ 1<=raw.len<=16 else badurl
+ n=0
+ for c in raw:
+  str.is_hex(c) else badurl
+  digit=if str.is_digit(c): c-'0' else: (c|32)-'a'+10
+  n=(n<<4)|digit
+ n
+
+/// Read signed attachment metadata. Discord verifies the signature on download.
+attachment(address str) Attachment!badurl:
+ u=_address(address)?
+ parts=str.split_by(u.path[1..],'/')
+ kind=parts.next() else badurl
+ kind=="attachments"||kind=="ephemeral-attachments" else badurl
+ for _..2: snowflake.valid(parts.next()??"") else badurl
+ file=parts.next() else badurl
+ file!=""&&file!="."&&file!=".."&&parts.next()==none else badurl
+ ex,is,hm=("","","")
+ for item in str.split_by(u.query,'&'):
+  key,value=str.split_once(item,"=") else continue
+  match key:
+   "ex":
+    ex==""&&value!="" else badurl
+    ex=value
+   "is":
+    is==""&&value!="" else badurl
+    is=value
+   "hm":
+    hm==""&&value!="" else badurl
+    hm=value
+   _: {}
+ hm!="" else badurl
+ issued=_timestamp(is)?
+ expires=_timestamp(ex)?
+ expires>issued else badurl
+ Attachment{address[..address.len-u.query.len-1],issued,expires}
+
+type FetchError=badurl|TlsDialErr
+
+_get<T>(pool *T,address str,max_body uint,timeout_ms int) http.Resp!FetchError uses alloc io net:
+ _=_address(address)?
+ max_body>0&&timeout_ms>0 else limit
+ pool.request("GET",address,"","",max_body,timeout_ms)?
+
+/// A bounded anonymous HTTPS GET. The response retains status, headers and original bytes.
+fetch(address str,max_body uint=20*1024*1024,timeout_ms int=30000,pool ?*http_tls.Client=none) http.Resp!FetchError uses alloc io net:
+ if client=pool: return _get(client,address,max_body,timeout_ms)?
+ use client=http_tls.client()
+ _get(&client,address,max_body,timeout_ms)?
+
+/// Decode an owned RGBA8 image, including Discord's indexed default avatars.
+decode_png(data str,max_pixels uint=png.DEFAULT_MAX_PIXELS) png.Image!png.PngErr uses alloc:
+ if data.len>=33&&data[25]==3: return _palette.decode(data,max_pixels)?
+ png.decode_limited(data,max_pixels)?
+
+/// Encode an image for a Discord image data field. The header selects the MIME type.
+data_uri(data str) Buf!badimage uses alloc:
+ mime=""
+ if str.starts_with(data,"\x89PNG\r\n\x1a\n"): mime="png"
+ elif str.starts_with(data,"\xff\xd8\xff"): mime="jpeg"
+ elif str.starts_with(data,"GIF87a")||str.starts_with(data,"GIF89a"): mime="gif"
+ else: fail badimage
+ out=f"data:image/{mime};base64,"
+ encoding.b64_encode_into(data,&out)
+ out
+
+test "all two-part image routes including DiscordGo group icons":
+ cases=[
+  (Kind.guild_icon,"icons/1/2.png"),
+  (Kind.guild_splash,"splashes/1/2.png"),
+  (Kind.discovery_splash,"discovery-splashes/1/2.png"),
+  (Kind.guild_banner,"banners/1/2.png"),
+  (Kind.user_banner,"banners/1/2.png"),
+  (Kind.guild_tag_badge,"guild-tag-badges/1/2.png"),
+  (Kind.user_avatar,"avatars/1/2.png"),
+  (Kind.application_icon,"app-icons/1/2.png"),
+  (Kind.application_cover,"app-icons/1/2.png"),
+  (Kind.application_asset,"app-assets/1/2.png"),
+  (Kind.store_asset,"app-assets/1/store/2"),
+  (Kind.team_icon,"team-icons/1/2.png"),
+  (Kind.role_icon,"role-icons/1/2.png"),
+  (Kind.event_cover,"guild-events/1/2.png"),
+  (Kind.group_icon,"channel-icons/1/2.png")
+ ]
+ for item in cases:
+  kind,path=item
+  address=image(kind,"1","2")?
+  assert(address.as_str()==f"{BASE}/{path}")
+
+test "achievement, sticker pack, store variant and avatar decoration":
+ icon=achievement("1","2","icon",64,"jpeg")?
+ assert(icon=="https://cdn.discordapp.com/app-assets/1/achievements/2/icons/icon.jpeg?size=64")
+ pack=pack_banner("7")?
+ assert(pack=="https://cdn.discordapp.com/app-assets/710982414301790216/store/7.png")
+ store=image(Kind.store_asset,"4","5",format="avif")?
+ assert(store=="https://cdn.discordapp.com/app-assets/4/store/5.avif")
+ decoration_url=decoration("a_abc-12")?
+ assert(decoration_url=="https://cdn.discordapp.com/avatar-decoration-presets/a_abc-12.png")
+
+test "static and animated emoji, stickers, icons and banner renditions":
+ still=emoji("5")?
+ assert(still=="https://cdn.discordapp.com/emojis/5.webp")
+ moving=emoji("5",128,animated=true)?
+ assert(moving=="https://cdn.discordapp.com/emojis/5.webp?size=128&animated=true")
+ for kind in [1,2]:
+  address=sticker("5",kind)?
+  assert(address=="https://cdn.discordapp.com/stickers/5.png")
+ lottie=sticker("5",3)?
+ gif=sticker("5",4)?
+ assert(lottie=="https://cdn.discordapp.com/stickers/5.json")
+ assert(gif=="https://media.discordapp.net/stickers/5.gif")
+ default_icon=image(Kind.guild_icon,"1","a_icon")?
+ assert(default_icon=="https://cdn.discordapp.com/icons/1/a_icon.webp?animated=true")
+ moving_banner=image(Kind.guild_banner,"2","a_hash",4096,"avif")?
+ assert(moving_banner=="https://cdn.discordapp.com/banners/2/a_hash.avif?size=4096&animated=true")
+ fallback=image(Kind.guild_icon,"1","a_hash",16,"gif")?
+ assert(fallback=="https://cdn.discordapp.com/icons/1/a_hash.gif?size=16")
+ flat=image(Kind.guild_icon,"1","a_hash",32,"jpg")?
+ assert(flat=="https://cdn.discordapp.com/icons/1/a_hash.jpg?size=32")
+
+test "guild profile overrides and nested or separate user data":
+ user="{\"id\":\"1\",\"avatar\":\"global\",\"banner\":\"a_global\"}"
+ member="{\"guild_id\":\"2\",\"user\":{\"id\":\"1\"},\"avatar\":\"a_member\",\"banner\":\"banner\"}"
+ joined=profile(user,member)?
+ from_member=profile(member)?
+ icon=joined.avatar(256)?
+ cover=from_member.banner()?
+ assert(icon=="https://cdn.discordapp.com/guilds/2/users/1/avatars/a_member.webp?size=256&animated=true")
+ assert(cover=="https://cdn.discordapp.com/guilds/2/users/1/banners/banner.png")
+ separate=profile(user,"{\"avatar\":null,\"banner\":null}","2")?
+ global_avatar=separate.avatar()?
+ global_banner=separate.banner(format="gif")?
+ assert(global_avatar=="https://cdn.discordapp.com/avatars/1/global.png")
+ assert(global_banner=="https://cdn.discordapp.com/banners/1/a_global.gif")
+
+test "default avatars distinguish current and zero-padded legacy usernames":
+ assert(default_index("20971520")?==5&&default_index("18446744073709551615","0")?==3)
+ assert(default_index("20971520","0009")?==4)
+ p=profile("{\"id\":\"20971520\",\"avatar\":null,\"discriminator\":\"0\"}")?
+ address=p.avatar(256,"avif")?
+ assert(address=="https://cdn.discordapp.com/embed/avatars/5.png")
+ old=Profile{user_id="12" discriminator="0007"}
+ legacy=old.avatar()?
+ assert(legacy=="https://cdn.discordapp.com/embed/avatars/2.png")
+ _=p.banner() !missing: return
+ assert(false)
+
+test "malformed profiles and mismatched account or guild IDs":
+ rejected=0
+ _=profile("{}") !badid: rejected++
+ _=profile("{\"id\":\"1\",\"avatar\":42}") !badimage: rejected++
+ _=profile("{\"id\":\"2\"}","[]") !badimage: rejected++
+ _=profile("{\"id\":\"2\"}","{\"user\":{\"id\":\"3\"}}") !badid: rejected++
+ _=profile("{\"id\":\"2\"}","{\"guild_id\":\"3\"}","4") !badid: rejected++
+ _=default_index("1","bad") !badid: rejected++
+ _=default_index("1","01234") !badid: rejected++
+ incomplete=profile("{\"id\":\"1\"}","{\"avatar\":\"member\"}")?
+ _=incomplete.avatar() !badid: rejected++
+ assert(rejected==8)
+
+test "invalid IDs, path segments, formats and sizes":
+ rejected=0
+ _=image(Kind.role_icon,"0","ok") !badid: rejected++
+ _=image(Kind.guild_icon,"1","") !missing: rejected++
+ _=image(Kind.application_asset,"1","asset") !badid: rejected++
+ _=image(Kind.user_avatar,"1","still",format="gif") !badformat: rejected++
+ _=emoji("1",format="png?query") !badformat: rejected++
+ _=sticker("1",5) !badformat: rejected++
+ assert(rejected==6)
+ for hash in ["a_../","a/b","a%2fb","x.png","x?size=256","a\n","猫"]:
+  _=image(Kind.guild_banner,"1",hash) catch {badimage: continue}?
+  assert(false)
+ for size in [1,8,15,17,100,4097,8192]:
+  _=image(Kind.guild_splash,"1","hash",size) catch {badsize: continue}?
+  assert(false)
+ for n..9:
+  size=16<<n
+  address=image(Kind.guild_icon,"1","x",size)?
+  assert(str.ends_with(address,f"?size={size}"))
+
+test "attachment timestamps and embed URL preserve encoded filenames":
+ address="https://cdn.discordapp.com/attachments/11/22/file%20name.png?ex=65d903de&is=65c68ede&hm=sample&"
+ a=attachment(address)?
+ assert(a.embed_url=="https://cdn.discordapp.com/attachments/11/22/file%20name.png")
+ assert(a.issued_at==0x65c68ede&&a.expires_at==0x65d903de)
+ b=attachment("https://media.discordapp.net/ephemeral-attachments/1/2/a?hm=opaque&is=1&ex=FF&width=16")?
+ assert(b.expires_at==255&&b.issued_at==1)
+
+test "signed attachment parser rejects incomplete or ambiguous metadata":
+ for query in ["","ex=2&is=1","is=1&hm=x","ex=z&is=1&hm=a","ex=1&is=2&hm=a","ex=ff&is=0&hm=","ex=ff&is=1&hm=x&ex=10","ex=10000000000000000&is=1&hm=abc"]:
+  address=f"{BASE}/attachments/1/2/file?{query}"
+  _=attachment(address) !badurl: continue
+  assert(false)
+ for path in ["images/1/2/file","attachments/1/2/","attachments/1/2/x/y","attachments/1/invalid/x","attachments/1/2/.."]:
+  address=f"{BASE}/{path}?is=1&ex=2&hm=x"
+  _=attachment(address) !badurl: continue
+  assert(false)
+
+struct _Origin: expected str
+
+_Origin.request(method,address,headers,body str,limit uint,timeout int) http.Resp!badhttp|limit uses alloc:
+ assert(method=="GET"&&address==expected&&body==""&&headers=="")
+ assert(limit==4096&&timeout==1500)
+ http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4\r\n\r\n\x89\xff\x00\n"),limit)?
+
+test "bounded GET keeps signed query, status, content type and arbitrary binary":
+ address="https://cdn.discordapp.com/attachments/1/2/file?is=ff&ex=AA0&hm=example&"
+ peer=_Origin{address}
+ resp=_get(&peer,address,4096,1500)?
+ assert(resp.status==200&&resp.header("Content-Type")=="image/png"&&resp.body()=="\x89\xff\x00\n")
+ pool=http_tls.client()
+ _=fetch(address,timeout_ms=0,pool=&pool) !limit: return
+ assert(false)
+
+test "fetch validates the HTTPS origin and bounds before connecting":
+ for address in ["","https://cdn.discordapp.com/","http://cdn.discordapp.com/a","https://discord.com/a","https://cdn.discordapp.com.example/a","https://cdn.discordapp.com@other.test/a","https://media.discordapp.net:444/a","https://cdn.discordapp.com/a#b","https://cdn.discordapp.com/x\r\nX: y"]:
+  _=fetch(address) catch {badurl: continue}?
+  assert(false)
+ _=fetch("https://media.discordapp.net/stickers/1.gif",max_body=0) !limit: return
+ assert(false)
+
+test "Discord image data MIME type follows the file header":
+ png=data_uri("\x89PNG\r\n\x1a\n")?
+ jpeg=data_uri("\xff\xd8\xff")?
+ gif=data_uri("GIF89a")?
+ assert(png=="data:image/png;base64,iVBORw0KGgo=")
+ assert(jpeg=="data:image/jpeg;base64,/9j/")
+ assert(gif=="data:image/gif;base64,R0lGODlh")
+ _=data_uri("...") !badimage: return
+ assert(false)
+
+test "PNG dispatch preserves truecolor and expands plain indexed avatars":
+ buf=str.buf_new()
+ png.encode_rgba(1,1,"\x01\x02\x03\x04",&buf)?
+ image=decode_png(buf,1)?
+ assert(image.as_bytes() as str=="\x01\x02\x03\x04")
+ avatar=encoding.b64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAMAAAAoyzS7AAAAA1BMVEVYZfKO7E4AAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")?
+ indexed=decode_png(avatar)?
+ assert(indexed.as_bytes() as str=="\x58\x65\xf2\xff")

@@ -1,0 +1,567 @@
+/// Discord Gateway v10. One background worker per shard handles socket I/O and heartbeats.
+
+pub import _gateway_send: Activity,Connection,SendError,presence
+pub import _gateway_session: Config,LoginError,shard_for,start_delay_ms
+import _gateway_send as commands
+import _gateway_session as protocol
+import _gateway_codec as codec
+import _gateway_ws as wss
+import _gateway_starts as gates
+import std/bytes
+import std/context
+import std/os
+import std/mock
+import std/par
+import std/rand
+import std/str
+import std/sync
+import std/time
+import std/ws
+
+/// Owned dispatch. Name, data and raw return views into one original payload.
+struct Event: _raw Buf,_packet codec.Packet,_latency ?uint
+
+Event.name() str: _packet.name(_raw)
+Event.data() str: _packet.data(_raw)
+Event.raw() str: _raw.as_str()
+Event.sequence() uint: _packet.sequence
+
+/// Decode an owned dispatch from a fixture, queue or recorded WebSocket message.
+parse(raw str) Event!badgateway uses alloc:
+ packet=codec.parse(raw)?
+ packet.op==0 else badgateway
+ Event{_raw=str.buf_from(raw) _packet=packet}
+
+const _MAX_EVENTS=128
+const _MAX_BYTES=32*1024*1024
+const _STALL_MS=100
+
+struct _Flow:
+ events par.Shared<sync.Chan<Event>>
+ out par.Shared<sync.Chan<commands.Request>>
+ ack par.Shared<sync.Chan<bool>>
+ bytes par.Shared<sync.Atomic>
+ guard context.Context
+
+_flow(guard context.Context) _Flow uses alloc sync:
+ events=par.shared(sync.chan<Event>(_MAX_EVENTS))
+ out=par.shared(sync.chan<commands.Request>(1))
+ ack=par.shared(sync.chan<bool>(1))
+ size=par.shared(sync.atomic(0))
+ _Flow{=events out ack bytes=size =guard}
+
+_Flow.clone() _Flow uses sync:
+ _Flow{events.clone(),out.clone(),ack.clone(),bytes.clone(),guard.clone()}
+
+_Flow.shutdown() uses sync:
+ out.as_ref().shutdown()
+ ack.as_ref().shutdown()
+ events.as_ref().shutdown()
+
+_Flow.room(n uint) bool uses sync:
+ bytes.as_ref().load()+n<=_MAX_BYTES&&events.as_ref().len_approx()<_MAX_EVENTS
+
+// There is one producer. After room(), send can only wait for the consumer
+// to finish releasing its already claimed slot, never for a handler to return.
+_Flow.push(event Event) bool uses alloc sync:
+ n=event._raw.len
+ _=bytes.as_ref().add(n)
+ if events.as_ref().send(event): return true
+ _=bytes.as_ref().sub(n)
+ false
+
+_now() uint uses io: os.now_ns()/1000000
+
+_beat<S>(socket *S,s *protocol.Session,pulse *protocol.Pulse,now uint)!net|rand|badws uses alloc io net:
+ s.limits.reserve(now,1) else net
+ payload=s.heartbeat()
+ socket.send(ws.OP_TEXT,payload)?
+ pulse.beat(now)
+
+_body(kind byte,msg Buf,compress bool) Buf!badgateway uses alloc:
+ if kind==ws.OP_TEXT: return msg
+ kind==ws.OP_BIN&&compress else badgateway
+ codec.inflate(msg)?
+
+_drive<S>(socket *S,s *protocol.Session,auth str,compress bool,flow *_Flow,starts ?*gates.Starts=none,zlib_stream bool=false) protocol.Exit!net|rand|badws|badgateway uses alloc io net sync:
+ stream codec.Stream
+ pulse protocol.Pulse
+ rng=rand.seed_os()?
+ hello_by=_now()+10000
+ pending ?Event=none
+ waiting=0
+ stall_by=0
+ while !flow.guard.done()&&!flow.events.as_ref().is_closed():
+  now=_now()
+  if pulse.interval==0:
+   if now>=hello_by: return protocol.Exit.retry
+  elif pulse.expired(now):
+   socket.finish(4000)
+   return protocol.Exit.retry
+  elif now>=pulse.due: _beat(socket,s,&pulse,now)?
+  poll_ms int=50
+  if flow.out.as_ref().len_approx()!=0:
+   if req=flow.out.as_ref().try_recv():
+    if req.close_code!=0:
+     flow.guard.cancel()
+     socket.finish(req.close_code)
+     _=flow.ack.as_ref().try_send(true)
+     return protocol.Exit.stop
+    ok=s.limits.reserve(now,req.op,req.guild)
+    if ok: socket.send(ws.OP_TEXT,req.wire)?
+    _=flow.ack.as_ref().try_send(ok)
+    // Give a waiting batch sender a short turnaround, then resume idle polling.
+    poll_ms=1
+  // Keep the worker responsive to heartbeat and command traffic during a short burst.
+  if waiting!=0:
+   if !flow.room(waiting):
+    if now>=stall_by: return protocol.Exit.backlog
+    time.sleep_ms(1)
+    continue
+   if held=pending:
+    seq=held.sequence()
+    if !flow.push(held): return protocol.Exit.stop
+    s.sequence=seq
+    waiting=0
+   pending=none
+   continue
+  frame=socket.read(poll_ms)? else continue
+  kind,msg=frame
+  if kind==ws.OP_CLOSE:
+   code=if msg.len>=2: bytes.read_u16_be(msg,0) else: 0
+   return protocol.closed(code)
+  raw Buf
+  if zlib_stream:
+   kind==ws.OP_BIN else badgateway
+   raw=stream.push(msg)? else continue
+  else: raw=_body(kind,msg,compress)?
+  packet=codec.parse(raw)?
+  match packet.op:
+   10:
+    now=_now()
+    pulse.hello(packet.data(raw),now,&rng)?
+    fresh=s.sequence==none
+    op=if fresh: 2 else: 6
+    s.limits.reserve(now,op) else return protocol.Exit.cooldown
+    if fresh:
+     defer:
+      s.identify_after=(os.now_ns()+999999)/1000000+5000
+      if gate=starts: gate.finish(true)
+     socket.send(ws.OP_TEXT,auth)?
+    else: socket.send(ws.OP_TEXT,auth)?
+   1:
+    pulse.interval!=0 else badgateway
+    _beat(socket,s,&pulse,_now())?
+   11: pulse.ack(_now())
+   7:
+    socket.finish(4000)
+    return protocol.Exit.resume
+   9:
+    data=packet.data(raw)
+    data=="true"||data=="false" else badgateway
+    socket.finish(4000)
+    return if data=="true": protocol.Exit.retry else: protocol.Exit.restart
+   0:
+    pulse.interval!=0 else badgateway
+    name=packet.name(raw)
+    if name=="READY":
+     s.ready(packet.data(raw))?
+     s.established=true
+    elif name=="RESUMED": s.established=true
+    s.id.len!=0 else badgateway
+    if !flow.room(raw.len):
+     waiting=raw.len
+     stall_by=_now()+_STALL_MS
+     pending=Event{raw,packet,pulse.latency}
+     continue
+    if !flow.push(Event{raw,packet,pulse.latency}): return protocol.Exit.stop
+    s.sequence=packet.sequence
+   _: {}
+ socket.finish()
+ protocol.Exit.stop
+
+pkg struct Discord: zlib_stream bool
+pkg Discord.open(host str) wss.Socket!net|rand|badws|badcert uses alloc io net:
+ wss.open(host,protocol.path(zlib_stream))?
+
+struct _Job<D>:
+ driver D
+ host,auth Buf
+ compress,zlib_stream bool
+ session protocol.Session
+ flow _Flow
+
+_connect<D>(j *_Job<D>,starts ?*gates.Starts) protocol.Exit!net|rand|badws|badcert|badgateway uses alloc io net sync:
+ if gate=starts:
+  if j.session.sequence==none&&!gate.wait(&j.flow.guard,claim=true): return protocol.Exit.stop
+ defer: if gate=starts: gate.finish()
+ socket=j.driver.open(j.host)?
+ _drive(&socket,&j.session,j.auth,j.compress,&j.flow,starts,j.zlib_stream)?
+
+_pump<D>(j *_Job<D>,starts ?gates.Starts) protocol.Exit!net|rand|badws|badcert|badgateway uses alloc io net sync:
+ if ticket=starts: return _connect(j,&ticket)?
+ _connect(j,none)?
+
+_serve<D>(job (_Job<D>,?gates.Starts)) (protocol.Exit,protocol.Session) uses alloc io net sync:
+ j,starts=job
+ why=_pump(&j,starts) catch {
+  rand: protocol.Exit.entropy
+  badgateway: protocol.Exit.malformed
+  badws: protocol.Exit.ws
+  badcert: protocol.Exit.cert
+  net: protocol.Exit.transport
+ }
+ j.flow.shutdown()
+ (why,j.session.take())
+
+_cycle<D>(driver D,host Buf,s protocol.Session,auth Buf,cfg Config,guard context.Context,handle Fn(Connection,Event) bool uses alloc io net sync,starts ?*gates.Starts) (protocol.Exit,protocol.Session)!thread uses alloc io net sync:
+ flow=_flow(guard)
+ worker=flow.clone()
+ ticket ?gates.Starts=none
+ if gate=starts: ticket=gate.for_shard(cfg.shard_id)
+ job=par.go(_serve<D>,(_Job<D>{driver,host,auth,cfg.compress,cfg.zlib_stream,s,worker},ticket))?
+ conn=commands.connection(flow.out.clone(),flow.ack.clone(),cfg.intents)
+ stopped=false
+ while item=flow.events.as_ref().recv():
+  _=flow.bytes.as_ref().sub(item._raw.len)
+  conn.latency_ms=item._latency
+  if flow.guard.done()||!handle(conn.clone(),item):
+   stopped=true
+   flow.events.as_ref().shutdown()
+   break
+ why,next=job.join()
+ if stopped: return (protocol.Exit.stop,next)
+ (why,next)
+
+type Error=LoginError|net|rand|badcert|badws|thread|shardingrequired|gatewayversion|disallowedintents|slowconsumer|startlimit
+
+pkg outcome(why protocol.Exit)!Error:
+ match why:
+  .cert: fail badcert
+  .ws: fail badws
+  .auth: fail badtoken
+  .shard: fail badshard
+  .sharding: fail shardingrequired
+  .version: fail gatewayversion
+  .invalid: fail badintents
+  .denied: fail disallowedintents
+  .malformed: fail badgateway
+  .entropy: fail rand
+  .backlog: fail slowconsumer
+  .workers: fail thread
+  .starts: fail startlimit
+  .threshold: fail badthreshold
+  .presence: fail badpresence
+  .oversized: fail toolarge
+  .transport: fail net
+  .stop: return
+  _: fail badgateway
+
+_delay(why protocol.Exit,failures uint,rng *rand.Rng) uint:
+ match why:
+  .cooldown: return 60000
+  .stop: return 0
+  .resume: if failures==0: return 0
+  .restart: if failures==0: return 1000+rng.below(4001)
+  _: {}
+ cap=if failures>=6: 60000 else: 1000<<failures
+ cap/2+rng.below(cap/2+1)
+
+_wait(guard *context.Context,ms uint) uses alloc io sync:
+ until=_now()+ms
+ while !guard.done():
+  now=_now()
+  if now>=until: return
+  step=until-now
+  step min=100
+  time.sleep_ms(step)
+
+/// Deliver ordered dispatches until the handler returns false or ctx is canceled.
+/// Pass the bot token without an Authorization prefix. Reconnects resume the session automatically.
+run(token str,cfg Config,handle Fn(Connection,Event) bool uses alloc io net sync,ctx ?*context.Context=none)!Error uses alloc io net sync:
+ run_with(Discord{cfg.zlib_stream},token,cfg,handle,ctx)?
+
+/// Use a trusted, copyable WebSocket dialer. Its socket receives the raw Identify or Resume payload.
+run_with<D>(driver D,token str,cfg Config,handle Fn(Connection,Event) bool uses alloc io net sync,ctx ?*context.Context=none)!Error uses alloc io net sync:
+ outcome(serve(driver,token,cfg,handle,ctx))?
+
+pkg serve<D>(driver D,token str,cfg Config,handle Fn(Connection,Event) bool uses alloc io net sync,ctx ?*context.Context,starts ?*gates.Starts=none) protocol.Exit uses alloc io net sync:
+ guard=context.with_cancel(ctx)
+ base=protocol.host(if cfg.url=="": protocol.ENDPOINT else: cfg.url) !_: return protocol.Exit.malformed
+ rng=rand.seed_os() !_: return protocol.Exit.entropy
+ s protocol.Session
+ failures=0
+ attempts=0
+ delay=0
+ first=true
+ while !guard.done():
+  if s.sequence==none:
+   if attempts>=5: return protocol.Exit.starts
+   now=_now()
+   if s.identify_after>now: delay max=s.identify_after-now
+  _wait(&guard,delay)
+  if guard.done(): return protocol.Exit.stop
+  auth=s.login(token,cfg) catch {
+   badtoken: return protocol.Exit.auth
+   badgateway: return protocol.Exit.malformed
+   badshard: return protocol.Exit.shard
+   badintents: return protocol.Exit.invalid
+   badthreshold: return protocol.Exit.threshold
+   badpresence: return protocol.Exit.presence
+   toolarge: return protocol.Exit.oversized
+  }
+  host str=if s.resume_host.len!=0&&failures<2: s.resume_host.as_str() else: base
+  peer=str.buf_from(host)
+  if s.sequence==none: attempts++
+  s.established=false
+  why,next=_cycle(driver,peer,s,auth,cfg,guard.clone(),handle,starts) !thread: return protocol.Exit.workers
+  if starts==none&&first&&why==protocol.Exit.transport&&!next.established: return why
+  first=false
+  s=next
+  match why:
+   .retry|.resume|.restart|.cooldown|.transport: {}
+   _: return why
+  if s.established:
+   failures=0
+   attempts=0
+  if why==protocol.Exit.restart: s.forget()
+  delay=_delay(why,failures,&rng)
+  failures++
+ protocol.Exit.stop
+
+enum _Mode: session auth malformed net cert entropy upgrade idle zombie invalid valid ignore overload close
+struct _Script: mode _Mode
+struct _Peer: mode _Mode,resume,voice,logged,beat bool,i uint
+
+_Script.open(host str) _Peer!net|badcert|rand|badws:
+ match mode:
+  .net: fail net
+  .cert: fail badcert
+  .entropy: fail rand
+  .upgrade: fail badws
+  _: {}
+ assert(host=="gateway.discord.gg"||host=="gateway-west.discord.gg")
+ _Peer{=mode resume=host=="gateway-west.discord.gg"}
+
+_Peer.send(op byte,data str)!net|rand|badws:
+ assert(op==ws.OP_TEXT)
+ pkt=codec.parse(data) !_: fail badws
+ d=pkt.data(data)
+ match pkt.op:
+  2:
+   assert(!resume&&!logged&&str.contains(d,"\"intents\":513"))
+   logged=true
+  6:
+   assert(resume&&!logged&&str.contains(d,"\"seq\":43")&&str.contains(d,"\"session_id\":\"sid\""))
+   logged=true
+  4:
+   assert(logged&&str.contains(d,"\"channel_id\":\"2\""))
+   voice=true
+  1:
+   if voice&&d=="42"||d=="null": beat=true
+  _: fail badws
+
+_Peer.read(timeout int) ?(byte,Buf)!net|rand|badws uses alloc sync:
+ if mode==_Mode.idle:
+  time.sleep_ms(10001)
+  return none
+ if mode==_Mode.invalid: return (ws.OP_TEXT,str.buf_from("{\"op\":9,\"d\":false}"))
+ if mode==_Mode.valid: return (ws.OP_TEXT,str.buf_from("{\"op\":9,\"d\":true}"))
+ if mode==_Mode.ignore: return (ws.OP_TEXT,str.buf_from("{\"op\":7}"))
+ if mode==_Mode.auth: return (ws.OP_CLOSE,str.buf_from("\x0f\xa4"))
+ if mode==_Mode.malformed: return (ws.OP_TEXT,str.buf_from("invalid"))
+ if i==0:
+  i++
+  return (ws.OP_TEXT,str.buf_from("{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}"))
+ assert(logged)
+ if mode==_Mode.zombie:
+  time.sleep_ms(45001)
+  return none
+ if mode==_Mode.overload&&i>=2: return (ws.OP_TEXT,str.buf_from("{\"op\":0,\"t\":\"OVERLOAD\",\"d\":0,\"s\":43}"))
+ if resume:
+  if i==1:
+   i++
+   return (ws.OP_TEXT,str.buf_from("{\"op\":0,\"t\":\"FUTURE_EVENT\",\"s\":44,\"d\":[1]}"))
+  if i==2:
+   i++
+   return (ws.OP_TEXT,str.buf_from("{\"op\":0,\"t\":\"RESUMED\",\"s\":45,\"d\":{}}"))
+  time.sleep_ms(1)
+  return none
+ if i==2&&!voice:
+  time.sleep_ms(1)
+  return none
+ i++
+ match i:
+  2: return (ws.OP_TEXT,str.buf_from("{\"op\":0,\"t\":\"READY\",\"s\":42,\"d\":{\"session_id\":\"sid\",\"resume_gateway_url\":\"wss://gateway-west.discord.gg\"}}"))
+  3: return (ws.OP_TEXT,str.buf_from("{\"op\":1}"))
+  4:
+   assert(beat)
+   return (ws.OP_TEXT,str.buf_from("{\"op\":11}"))
+  5: return (ws.OP_TEXT,str.buf_from("{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"s\":43,\"d\":{\"id\":\"1\"}}"))
+  _: return (ws.OP_TEXT,str.buf_from("{\"op\":7}"))
+
+_Peer.finish(code half=1000):
+ if mode==_Mode.close: assert(code==1012)
+ if mode==_Mode.session:
+  if resume: assert(code==1000)
+  else: assert(code==4000)
+
+test "ordered dispatch, handler send, ACK, reconnect, replay, clean stop":
+ seen=0
+ run_with(_Script{_Mode.session},"example",.{intents=513},|conn,event| {
+  assert(event.sequence()==42+seen)
+  assert(str.contains(event.raw(),event.name()))
+  match seen {
+   0 {
+    assert(event.name()=="READY")
+    conn.voice("1","2") !_: return false
+   }
+   1: assert(event.name()=="MESSAGE_CREATE"&&event.data()=="{\"id\":\"1\"}"&&conn.latency_ms!=none)
+   2: assert(event.name()=="FUTURE_EVENT"&&event.data()=="[1]")
+   3: assert(event.name()=="RESUMED")
+   _: assert(false)
+  }
+  seen++
+  seen<4
+ })?
+ assert(seen==4)
+
+test "dispatch fixtures preserve original bytes and reject control frames":
+ raw="{\"t\":\"MESSAGE_CREATE\",\"d\":{\"content\":\"hello\"},\"op\":0,\"s\":0}"
+ e=parse(raw)?
+ assert(e.raw()==raw&&e.data()=="{\"content\":\"hello\"}")
+ assert(e.sequence()==0&&e.name()=="MESSAGE_CREATE")
+ _=parse("{\"op\":10,\"d\":{}}") !badgateway: return
+ assert(false)
+
+test "an explicit close stops only this shard":
+ ctx=context.with_cancel(none)
+ seen=false
+ run_with(_Script{_Mode.close},"example",.{intents=513},|conn,event|{
+  assert(event.name()=="READY")
+  conn.disconnect(1012) !_: return false
+  seen=true
+  true
+ },&ctx)?
+ assert(seen&&!ctx.done())
+
+test "persistent invalid sessions stop after bounded startup attempts":
+ use clock=mock.clock_guard(0)
+ run_with(_Script{_Mode.invalid},"example",.{},|_,_|false) !startlimit: return
+ assert(false)
+
+test "initial dial and fatal closure failures are surfaced without an Identify loop":
+ n=0
+ run_with(_Script{_Mode.net},"sample",.{},|_,_|false) !net: n++
+ run_with(_Script{_Mode.cert},"sample",.{},|_,_|false) !badcert: n++
+ run_with(_Script{_Mode.upgrade},"sample",.{},|_,_|false) !badws: n++
+ run_with(_Script{_Mode.entropy},"sample",.{},|_,_|false) !rand: n++
+ run_with(_Script{_Mode.auth},"sample",.{},|_,_|false) !badtoken: n++
+ run_with(_Script{_Mode.malformed},"sample",.{},|_,_|false) !badgateway: n++
+ assert(n==6)
+
+test "timeouts and missing heartbeat ACKs trigger bounded reconnects":
+ use clock=mock.clock_guard(0)
+ flow=_flow(context.background())
+ s protocol.Session
+ auth=s.login("example",.{intents=513})?
+ idle=_Peer{mode=_Mode.idle}
+ assert(_drive(&idle,&s,auth,false,&flow)?==protocol.Exit.retry)
+ assert(!idle.logged)
+ zombie=_Peer{mode=_Mode.zombie}
+ assert(_drive(&zombie,&s,auth,false,&flow)?==protocol.Exit.retry)
+ assert(zombie.beat&&zombie.logged)
+
+test "reconnect can precede Hello, invalid session controls re-identification":
+ flow=_flow(context.background())
+ s protocol.Session
+ for mode in [_Mode.invalid,_Mode.valid,_Mode.ignore]:
+  peer=_Peer{=mode}
+  why=_drive(&peer,&s,"",false,&flow)?
+  if mode==_Mode.invalid: assert(why==protocol.Exit.restart)
+  elif mode==_Mode.valid: assert(why==protocol.Exit.retry)
+  else: assert(why==protocol.Exit.resume)
+  assert(!peer.logged)
+
+test "Identify releases its slot before the handler receives READY":
+ root=gates.starts(2,1,2,2,60000)
+ current=root.for_shard(0)
+ next=root.for_shard(1)
+ now=os.now_ns()
+ use clock=mock.clock_guard(mono_ns=now)
+ received=false
+ why=serve(_Script{_Mode.overload},"sample",.{intents=513},|conn,event|{
+  timeout=context.with_timeout(none,time.from_sec(10))
+  received=event.name()=="READY"&&next.wait(&timeout,true)
+  next.finish()
+  false
+ },none,&current)
+ assert(why==protocol.Exit.stop&&received)
+ assert(os.now_ns()>=now+5000000000)
+
+test "failed dials release their reservation and stop after five sharded attempts":
+ use clock=mock.clock_guard(mono_ns=os.now_ns())
+ root=gates.starts(1,1,1,1,60000)
+ timeout=context.with_timeout(none,time.from_sec(45))
+ why=serve(_Script{_Mode.net},"sample",.{},|_,_|false,&timeout,&root)
+ assert(why==protocol.Exit.starts)
+ assert(root.wait(&timeout,true))
+ root.finish()
+
+test "a brief handler pause can drain a burst and send while the queue is full":
+ seen=0
+ run_with(_Script{_Mode.overload},"sample",.{intents=513},|conn,event|{
+  if seen==0 {
+   time.sleep_ms(15)
+   conn.voice("1","2") !_: return false
+  }
+  seen++
+  seen<512
+ })?
+ assert(seen==512)
+
+test "bounded event queue reports backpressure without silently skipping events":
+ use clock=mock.clock_guard(0)
+ flow=_flow(context.background())
+ s protocol.Session
+ auth=s.login("example",.{intents=513})?
+ peer=_Peer{mode=_Mode.overload}
+ assert(_drive(&peer,&s,auth,false,&flow)?==protocol.Exit.backlog)
+ assert(flow.events.as_ref().len_approx()==128)
+ flow.bytes.as_ref().store(33554432)
+ assert(!flow.room(1))
+ assert(flow.bytes.as_ref().load()==33554432)
+
+test "reconnect policy distinguishes fatal codes and jitters transient failures":
+ rng=rand.rng(40)
+ assert(_delay(protocol.Exit.stop,0,&rng)==0)
+ assert(_delay(protocol.Exit.resume,0,&rng)==0)
+ assert(_delay(protocol.Exit.cooldown,0,&rng)==60000)
+ assert(1000<=_delay(protocol.Exit.restart,0,&rng)<=5000)
+ assert(500<=_delay(protocol.Exit.retry,0,&rng)<=1000)
+ assert(30000<=_delay(protocol.Exit.retry,25,&rng)<=60000)
+ rejected=0
+ outcome(protocol.Exit.shard) !badshard: rejected++
+ outcome(protocol.Exit.sharding) !shardingrequired: rejected++
+ outcome(protocol.Exit.invalid) !badintents: rejected++
+ outcome(protocol.Exit.denied) !disallowedintents: rejected++
+ outcome(protocol.Exit.version) !gatewayversion: rejected++
+ outcome(protocol.Exit.backlog) !slowconsumer: rejected++
+ assert(rejected==6)
+
+test "invalid config and canceled contexts never dial":
+ rejected=0
+ run("",.{},|_,_|false) !badtoken: rejected++
+ run("sample",.{url="wss://example.test"},|_,_|false) !badgateway: rejected++
+ assert(rejected==2)
+ use clock=mock.clock_guard(0)
+ ctx=context.with_timeout(none,time.from_ms(500))
+ _wait(&ctx,5000)
+ assert(_now()==500)
+ run("sample",.{},|_,_|false,&ctx)?
+ assert(ctx.done())
+
+test "the live adapter rejects a malformed authority before TLS":
+ discord=Discord{}
+ _=discord.open("gateway.discord.gg\r\nInjected: no") !badws: return
+ assert(false)

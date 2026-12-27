@@ -1,0 +1,20 @@
+qqcord 0.1.0 | Discord v10 | qq 0.8.20 | Apache-2.0
+Install  qq add github.com/a1eksis/qqcord@v0.1.0
+Verify   qq sync --locked && qq pkg-verify
+Build    qq build -t native --release -o bot
+Starter  examples/app.qq in the checkout. Consumers import qqcord/app, qqcord/commands and qqcord/interactions.
+Run      ./bot invite then ./bot check then ./bot register ping then ./bot
+Gateway  DISCORD_TOKEN (raw), DISCORD_GUILD_ID. No automatic registration. Global registration needs --global.
+HTTP     ./bot http with DISCORD_PUBLIC_KEY behind HTTPS. POST /interactions. Keep signed body bytes intact.
+REST     client=rest.bot(token)? then resp=client.request(routes.get_my_user())? then rest.check(&resp)?
+JSON     rest.decode<T>(&resp)? projects fields. str borrows. Buf owns. resp.body() retains unknown fields.
+IDs      Snowflakes are decimal strings. Pass decoded path segments. Encode query with std/url without a leading ?.
+Messages client.send(channel_id,text)? or messages.draft() then .finish(). Use files= for multipart.
+Events   Read e.name(), e.data(), e.sequence(). Keep callbacks short. Acknowledge once. Defer slow work.
+Scale    shards.run creates a worker per shard. client.fork() shares rate limits. cache.apply(e.name(),e.data())?
+Storage  Cache views expire at mutation. Copy with str.buf_from. storage.open(path)? persists app data and cursors.
+Lookup   qq s --pub --json src/routes.qq
+Contract python3 tools/routes.py --show create_message
+Checks   qq test -t interp --strict-borrows src tests examples && qq d src tests examples
+Full     sh tools/check.sh in a checkout, no credentials. See docs/testing.md for live effects.
+Sources  https://github.com/a1eksis/qqcord/blob/main/llms.txt

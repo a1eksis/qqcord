@@ -1,0 +1,180 @@
+/// Pair the Gateway events belonging to one voice join.
+
+import snowflake
+import std/json
+import std/str
+import std/ws
+import _gateway_ws as wss
+import _voice_rtp: clear_secret
+
+/// A pending join owns the temporary voice credentials. Start fresh for every move.
+struct Join:
+ _guild,_channel,_user,_port uint
+ _host,_session,_token Buf
+
+Join.close() uses alloc:
+ clear_secret(_session[..])
+ clear_secret(_token[..])
+ _host.close()
+ _session.close()
+ _token.close()
+
+pkg id(value str) uint!badvoice:
+ snowflake.parse(value) !badid: fail badvoice
+
+pkg field(data,key str) Buf!badvoice uses alloc:
+ value=json.obj_get_str(data,key) else badvoice
+ value.len>0 else badvoice
+ value
+
+pkg number(data,key str) uint!badvoice:
+ raw=json.obj_get(data,key) else badvoice
+ str.parse_u64_strict(raw) !_: fail badvoice
+
+pkg envelope(op uint,data str) Buf uses alloc:
+ msg=json.object()
+ msg.add_u64("op",op)
+ msg.add_raw("d",data)
+ msg.into_buf()
+
+/// Use the bot's own user ID, available from READY.user.id.
+join(guild_id,channel_id,user_id str) Join!badvoice:
+ .{_guild=id(guild_id)? _channel=id(channel_id)? _user=id(user_id)?}
+
+_endpoint(endpoint str) (str,uint)!badvoice:
+ host=endpoint
+ port=443
+ if pair=str.split_once(endpoint,":"):
+  name,raw=pair
+  host=name
+  port=str.parse_u64_strict(raw) !_: fail badvoice
+  0<port<=65535 else badvoice
+ host.len<=253&&(str.ends_with(host,".discord.media")||str.ends_with(host,".discord.gg")) else badvoice
+ for label in str.split_by(host,'.'):
+  0<label.len<=63&&label[0]!='-'&&label[label.len-1]!='-' else badvoice
+  for c in label: str.is_alnum(c)||c=='-' else badvoice
+ (host,port)
+
+/// Feed Gateway event name and raw d object. True once both matching events arrive.
+Join.update(name,data str) bool!badvoice|left uses alloc:
+ if name!="VOICE_STATE_UPDATE"&&name!="VOICE_SERVER_UPDATE": return false
+ json.validate(data) else badvoice
+ if (json.obj_get(data,"guild_id")??"null")=="null": return false
+ if id(field(data,"guild_id")?)?!=_guild: return false
+ if name=="VOICE_STATE_UPDATE":
+  if id(field(data,"user_id")?)?!=_user: return false
+  clear_secret(_session[..])
+  _session.clear()
+  if json.obj_get(data,"channel_id")=="null"||id(field(data,"channel_id")?)?!=_channel:
+   clear_secret(_token[..])
+   _token.clear()
+   fail left
+  session=field(data,"session_id")?
+  _session.push(session)
+ else:
+  _host.clear()
+  clear_secret(_token[..])
+  _token.clear()
+  if json.obj_get(data,"endpoint")=="null": return false
+  input=field(data,"endpoint")?
+  host,port=_endpoint(input)?
+  _host.push(host)
+  _port=port
+  token=field(data,"token")?
+  _token.push(token)
+ _complete()
+
+Join._complete() bool: _session.len>0&&_token.len>0&&_host.len>0
+
+/// Transfer matched credentials from a callback or container into connect.
+Join.take() Join:
+ Join{_guild,_channel,_user,_port,_host.take(),_session.take(),_token.take()}
+
+pkg Join.channel() uint: _channel
+pkg Join.user() uint: _user
+
+Join._auth(resuming bool,seq int) Buf!badvoice uses alloc:
+ _complete() else badvoice
+ d=json.object()
+ guild=f"{_guild}"
+ d.add_str("server_id",guild)
+ d.add_str("session_id",_session)
+ d.add_str("token",_token)
+ if resuming:
+  d.add_i64("seq_ack",seq)
+  return envelope(7,d.finish())
+ user=f"{_user}"
+ d.add_str("user_id",user)
+ d.add_u64("max_dave_protocol_version",1)
+ envelope(0,d.finish())
+
+pkg Join.dial(bundle str,resuming bool,seq int) wss.Socket!badvoice|net|badcert|rand|badws uses alloc io net:
+ auth=_auth(resuming,seq)?
+ defer clear_secret(auth[..])
+ sock=wss.open(_host,"/?v=8",_port,bundle)?
+ sock.send(ws.OP_TEXT,auth)?
+ sock
+
+const _SERVER="{\"guild_id\":\"1\",\"endpoint\":\"london-1.discord.media:2048\",\"token\":\"s\\\"t\"}"
+const _STATE="{\"guild_id\":\"1\",\"channel_id\":\"2\",\"user_id\":\"3\",\"session_id\":\"abcd\"}"
+
+test "pair updates in either order and resume with the last sequence":
+ for first in [true,false]:
+  j=join("1","2","3")?
+  assert(j.channel()==2&&j.user()==3)
+  assert(!j.update("READY","")?)
+  if first:
+   assert(!j.update("VOICE_SERVER_UPDATE",_SERVER)?)
+   assert(j.update("VOICE_STATE_UPDATE",_STATE)?)
+  else:
+   assert(!j.update("VOICE_STATE_UPDATE",_STATE)?)
+   assert(j.update("VOICE_SERVER_UPDATE",_SERVER)?)
+  assert(j._port==2048&&j._host.as_str()=="london-1.discord.media")
+  auth=j._auth(false,-1)?
+  data=json.obj_get(auth,"d")?
+  assert(number(auth,"op")?==0&&number(data,"max_dave_protocol_version")?==1)
+  token=field(data,"token")?
+  assert(token.as_str()=="s\"t")
+  resumed=j._auth(true,65535)?
+  d=json.obj_get(resumed,"d")?
+  assert(number(resumed,"op")?==7&&number(d,"seq_ack")?==65535&&json.obj_get(d,"user_id")==none)
+
+test "ignore unrelated dispatches and discard invalidated servers":
+ j=join("1","2","3")?
+ assert(!j.update("VOICE_STATE_UPDATE","{}")?)
+ assert(!j.update("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"4\"}")?)
+ assert(!j.update("VOICE_SERVER_UPDATE","{\"guild_id\":\"4\"}")?)
+ assert(!j.update("VOICE_SERVER_UPDATE",_SERVER)?)
+ assert(!j.update("VOICE_SERVER_UPDATE","{\"guild_id\":\"1\",\"endpoint\":null}")?)
+ assert(!j.update("VOICE_STATE_UPDATE",_STATE)?)
+ assert(j._token.len==0&&j._host.len==0)
+ _=j._auth(false,-1) !badvoice: return
+ assert(false)
+
+test "disconnection invalidates a pending join":
+ j=join("1","2","3")?
+ _=j.update("VOICE_STATE_UPDATE",_STATE)?
+ _=j.update("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"3\",\"channel_id\":null}") catch {left: return}?
+ assert(false)
+
+test "voice credentials only go to validated Discord endpoints":
+ host,port=_endpoint("us-east.discord.gg")?
+ assert(host=="us-east.discord.gg"&&port==443)
+ for invalid in [".discord.media","x.discord.media.evil","@bad.discord.media","x.discord.media:0","x.discord.media:65536","x.discord.media:123:4","x..discord.gg","-x.discord.gg","x\r\n.discord.gg"]:
+  _=_endpoint(invalid) !badvoice: continue
+  assert(false)
+ for invalid in ["","0","01","-1","18446744073709551616"]:
+  _=join(invalid,"1","2") !badvoice: continue
+  assert(false)
+
+test "taking a join consumes credentials without invalidating the IDs":
+ j=join("1","2","3")?
+ assert(!j.update("VOICE_STATE_UPDATE",_STATE)?)
+ assert(j.update("VOICE_SERVER_UPDATE",_SERVER)?)
+ moved=j.take()
+ assert(moved._complete()&&!j._complete())
+ assert(!j.update("VOICE_STATE_UPDATE",_STATE)?)
+ assert(j.update("VOICE_SERVER_UPDATE",_SERVER)?)
+ for invalid in ["{","{\"guild_id\":2}","{\"guild_id\":\"1\",\"endpoint\":\"\"}","{\"guild_id\":\"1\",\"endpoint\":\"london.discord.media\"}"]:
+  _=j.update("VOICE_SERVER_UPDATE",invalid) catch {badvoice: continue}?
+  assert(false)

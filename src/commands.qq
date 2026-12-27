@@ -1,0 +1,368 @@
+/// Application command bodies for global and guild registration.
+import std/json
+import std/json_builder
+import std/owned_set
+import std/str
+import _fields as fields
+import _wire as wire
+import snowflake
+
+const CHAT_INPUT=1
+const USER_COMMAND=2
+const MESSAGE_COMMAND=3
+const PRIMARY_ENTRY_POINT=4
+const APP_HANDLER=1
+const DISCORD_LAUNCH_ACTIVITY=2
+
+const SUB_COMMAND=1
+const SUB_COMMAND_GROUP=2
+const STRING=3
+const INTEGER=4
+const BOOLEAN=5
+const USER=6
+const CHANNEL=7
+const ROLE=8
+const MENTIONABLE=9
+const NUMBER=10
+const ATTACHMENT=11
+
+const ROLE_PERMISSION=1
+const USER_PERMISSION=2
+const CHANNEL_PERMISSION=3
+
+/// Display label for an application command option type.
+option_name(kind uint) ?str:
+ match kind:
+  SUB_COMMAND: "SubCommand"
+  SUB_COMMAND_GROUP: "SubCommandGroup"
+  STRING: "String"
+  INTEGER: "Integer"
+  BOOLEAN: "Boolean"
+  USER: "User"
+  CHANNEL: "Channel"
+  ROLE: "Role"
+  MENTIONABLE: "Mentionable"
+  NUMBER: "Number"
+  ATTACHMENT: "Attachment"
+  _: none
+
+const _LIMIT=8000
+
+struct _Option:
+ kind,name,description,name_localizations,description_localizations str
+ required,choices,autocomplete,options str
+
+_Option._size(id uint,label,details str,names ?*fields.OptionNames=none) ?uint uses alloc:
+ if !(SUB_COMMAND<=id<=ATTACHMENT): return none
+ n=fields.localized(label,name_localizations,32,true,names)?
+ n+=fields.localized(details,description_localizations,100)?
+ if id in SUB_COMMAND,SUB_COMMAND_GROUP:
+  if required!=""||autocomplete!=""||choices!="": return none
+  if options=="": return if id==SUB_COMMAND: n else: none
+  return n+_options(options,id)?
+ if options!=""||!(required in "","true","false")||!(autocomplete in "","true","false"): return none
+ if choices!=""||autocomplete!="":
+  if !(id in STRING,INTEGER,NUMBER): return none
+  if choices!="":
+   if autocomplete=="true": return none
+   n+=fields.choice_size(choices,id)?
+ n
+
+_options(raw str,parent uint) ?uint uses alloc:
+ names=fields.OptionNames{owned_set.new(),owned_set.new(),owned_set.new()}
+ it=json.arr_iter(raw)
+ optional=false
+ nested=false
+ size=0
+ label Buf
+ details Buf
+ while item=it.next():
+  if names.defaults.len()==25: return none
+  arg=fields.read<_Option>(item)?
+  kind=str.parse_u64_strict(arg.kind) !_: return none
+  if parent==SUB_COMMAND_GROUP&&kind!=SUB_COMMAND: return none
+  if parent==SUB_COMMAND&&kind<=SUB_COMMAND_GROUP: return none
+  if names.defaults.is_empty(): nested=kind<=SUB_COMMAND_GROUP
+  if nested!=(kind<=SUB_COMMAND_GROUP): return none
+  if optional&&arg.required=="true": return none
+  if arg.required!="true": optional=true
+  name=fields.string(arg.name,&label)?
+  description=fields.string(arg.description,&details)?
+  size+=arg._size(kind,name,description,&names)?
+  if size>_LIMIT: return none
+ if !it.ok()||(parent==SUB_COMMAND_GROUP&&names.defaults.is_empty()): return none
+ size
+
+_valid(kind uint,name,description,options str,handler uint,names str="",descriptions str="") bool uses alloc:
+ if !(CHAT_INPUT<=kind<=PRIMARY_ENTRY_POINT): return false
+ if handler!=0&&(kind!=PRIMARY_ENTRY_POINT||!(handler in APP_HANDLER,DISCORD_LAUNCH_ACTIVITY)): return false
+ size=fields.localized(name,names,32,kind==CHAT_INPUT) else return false
+ if kind!=CHAT_INPUT&&options!="": return false
+ if kind in USER_COMMAND,MESSAGE_COMMAND: return description==""&&(descriptions in "","null")
+ n=fields.localized(description,descriptions,100) else return false
+ size+=n
+ if options!="":
+  extra=_options(options,0) else return false
+  size+=extra
+ size<=_LIMIT
+
+/// Decoded registration identity and scope constraints of a finished command.
+struct Definition:
+ name Buf
+ kind uint
+ global_only bool
+
+struct _Command:
+ kind,name,description,name_localizations,description_localizations str
+ options,handler,contexts,integration_types,dm_permission str
+
+// Context and installation lists are nonempty sets of small enum values.
+_scope(raw str,hi uint) bool:
+ if raw in "","null": return true
+ seen=0
+ it=json.arr_iter(raw)
+ while item=it.next():
+  n=str.parse_u64_strict(item) !_: return false
+  if n>hi||seen&(1<<n)!=0: return false
+  seen|=1<<n
+ it.ok()&&seen!=0
+
+/// Validate a registration body after adding optional fields and localizations.
+validate(body str) Definition!badcommand uses alloc:
+ c=fields.read<_Command>(body) else badcommand
+ kind=CHAT_INPUT
+ if c.kind!="": kind=str.parse_u64_strict(c.kind) !_: fail badcommand
+ name=fields.decode(c.name) else badcommand
+ description=""
+ escaped Buf
+ if c.description!="":
+  kind in CHAT_INPUT,PRIMARY_ENTRY_POINT else badcommand
+  description=fields.string(c.description,&escaped) else badcommand
+ handler=0
+ if c.handler!="":
+  handler=str.parse_u64_strict(c.handler) !_: fail badcommand
+  handler!=0 else badcommand
+ _valid(kind,name,description,c.options,handler,c.name_localizations,c.description_localizations) else badcommand
+ _scope(c.contexts,2)&&_scope(c.integration_types,1)&&(c.dm_permission in "","true","false","null") else badcommand
+ global_only=kind==PRIMARY_ENTRY_POINT||c.contexts!=""||c.integration_types!=""||c.dm_permission!=""
+ .{=name kind global_only}
+
+/// Start a command object. Add localizations, permissions, contexts or installation types before finish().
+command(kind uint,name str,description str="",options ?const []str=none,handler uint=0) json_builder.Obj!badcommand uses alloc:
+ opts=fields.list(options,0,25) !_: fail badcommand
+ _valid(kind,name,description,opts,handler) else badcommand
+ obj=json.object()
+ obj.add_u64("type",kind)
+ obj.add_str("name",name)
+ if description!="": obj.add_str("description",description)
+ if opts.len>0: obj.add_raw("options",opts)
+ if handler!=0: obj.add_u64("handler",handler)
+ obj
+
+/// Complete slash-command payload. Pass finished option objects as an inline list.
+slash(name,description str,options ?const []str=none) Buf!badcommand uses alloc:
+ obj=command(CHAT_INPUT,name,description,options)?
+ obj.into_buf()
+
+/// Start an option object. Use options for nested subcommands, choices for fixed answers.
+option(kind uint,name,description str,required bool=false,choices ?const []str=none,autocomplete bool=false,options ?const []str=none) json_builder.Obj!badcommand uses alloc:
+ opts=fields.list(options,0,25) !_: fail badcommand
+ values=fields.list(choices,0,25) !_: fail badcommand
+ arg=_Option{choices=values.as_str() options=opts.as_str()}
+ if required: arg.required="true"
+ if autocomplete: arg.autocomplete="true"
+ size=arg._size(kind,name,description) else badcommand
+ size<=_LIMIT else badcommand
+ obj=json.object()
+ obj.add_u64("type",kind)
+ obj.add_str("name",name)
+ obj.add_str("description",description)
+ if required: obj.add_bool("required",true)
+ if values.len>0: obj.add_raw("choices",values)
+ if autocomplete: obj.add_bool("autocomplete",true)
+ if opts.len>0: obj.add_raw("options",opts)
+ obj
+
+/// Choice for a string option or autocomplete response.
+choice(name,value str) json_builder.Obj!badcommand uses alloc:
+ fields.fits(name,1,100)&&fields.fits(value,0,100) else badcommand
+ obj=json.object()
+ obj.add_str("name",name)
+ obj.add_str("value",value)
+ obj
+
+/// Choice for a number or integer option. Integer choices are checked when added to an option.
+number_choice(name str,value f64) json_builder.Obj!badcommand uses alloc:
+ fields.fits(name,1,100)&&-9007199254740992.0<=value<=9007199254740992.0 else badcommand
+ obj=json.object()
+ obj.add_str("name",name)
+ obj.add_f64("value",value) else badcommand
+ obj
+
+/// The permission target for all channels in a guild is one less than the guild ID.
+guild_all_channels_id(guild_id str) Buf!badid uses alloc:
+ id=snowflake.parse(guild_id)?
+ f"{id-1}"
+
+/// One entry in a command's guild permissions array.
+permission(kind uint,id str,allow bool) Buf!badcommand uses alloc:
+ ROLE_PERMISSION<=kind<=CHANNEL_PERMISSION&&snowflake.valid(id) else badcommand
+ obj=json.object()
+ obj.add_u64("type",kind)
+ obj.add_str("id",id)
+ obj.add_bool("permission",allow)
+ obj.into_buf()
+
+struct _Permission: kind,id,permission str
+
+/// Complete a guild command permission replacement. Passing no entries resets the overrides.
+permissions(entries ?const []str=none) Buf!badcommand uses alloc:
+ list=fields.list(entries,0,100) !_: fail badcommand
+ if list.len==0: return str.buf_from("{\"permissions\":[]}")
+ seen=owned_set.new()
+ it=json.arr_iter(list)
+ while entry=it.next():
+  p=fields.read<_Permission>(entry) else badcommand
+  kind=str.parse_u64_strict(p.kind) !_: fail badcommand
+  ROLE_PERMISSION<=kind<=CHANNEL_PERMISSION else badcommand
+  id=wire.id(p.id) else badcommand
+  p.permission in "true","false" else badcommand
+  target=f"{kind}/{id}"
+  seen.add(target) else badcommand
+ it.ok() else badcommand
+ obj=json.object()
+ obj.add_raw("permissions",list)
+ obj.into_buf()
+
+test "option labels follow Discord's one-based option IDs":
+ for i,label in ["SubCommand","SubCommandGroup","String","Integer","Boolean","User","Channel","Role","Mentionable","Number","Attachment"]:
+  assert(option_name(i+1)==label)
+ assert(option_name(0)==none&&option_name(12)==none)
+
+test "slash and context commands, localization and activity handlers":
+ assert(slash("ping","Check latency")?=="{\"type\":1,\"name\":\"ping\",\"description\":\"Check latency\"}")
+ user=command(USER_COMMAND,"View Profile")?
+ user.add_str("default_member_permissions","0")
+ user.add_raw("contexts","[0,1]")
+ profile=validate(user.finish())?
+ assert(profile.global_only&&profile.kind==USER_COMMAND&&profile.name=="View Profile")
+ message=command(MESSAGE_COMMAND,"Translate")?
+ message.add_raw("name_localizations","{\"fr\":\"Traduire\"}")
+ action=validate(message.finish())?
+ assert(action.kind==MESSAGE_COMMAND&&!action.global_only)
+ launch=command(PRIMARY_ENTRY_POINT,"Launch","Play",handler=DISCORD_LAUNCH_ACTIVITY)?
+ assert(json.obj_get(launch.finish(),"handler")=="2")
+ entry=validate(launch.finish())?
+ assert(entry.name=="Launch"&&entry.kind==PRIMARY_ENTRY_POINT&&entry.global_only)
+
+test "nested command groups, typed choices and extended options":
+ dog=choice("Dog","dog")?
+ animal=option(STRING,"animal","Choose one",required=true,choices=[dog.finish()])?
+ animal.add_u64("max_length",10)
+ n=option(INTEGER,"count","How many?",autocomplete=true)?
+ n.add_i64("min_value",-1)
+ sub=option(SUB_COMMAND,"feed","Feed it",options=[animal.finish(),n.finish()])?
+ group=option(SUB_COMMAND_GROUP,"pet","Pets",options=[sub.finish()])?
+ built=slash("zoo","Manage pets",[group.finish()])?
+ assert(json.arr_get(json.obj_get(built,"options")?,0)?==group.finish())
+
+test "the 8000-character budget includes nested options and each longest localization":
+ // 40 choices cost 40*(100+99), plus 8 for their options, subcommand and group.
+ words=json.array()
+ base=str.repeat("é",97)
+ for i..20:
+  id=f"{i+10}"
+  value=f"{base}{id}"
+  c=choice(id,value)?
+  labels=f"{{\"fr\":\"{base}x{id}\",\"de\":\"{id}\"}}"
+  c.add_raw("name_localizations",labels)
+  words.add_raw(c.finish())
+ a=option(STRING,"a","d")?
+ b=option(STRING,"b","d")?
+ a.add_raw("choices",words.finish())
+ b.add_raw("choices",words.finish())
+ sub=option(SUB_COMMAND,"s","d",options=[a.finish(),b.finish()])?
+ group=option(SUB_COMMAND_GROUP,"g","d",options=[sub.finish()])?
+ description=str.repeat("x",31)
+ at=command(CHAT_INPUT,"x",description,[group.finish()])?
+ at.add_raw("description_localizations","{\"fr\":\"Court\"}")
+ _=validate(at.finish())?
+ over=command(CHAT_INPUT,"x",description,[group.finish()])?
+ over.add_raw("name_localizations","{\"de\":\"xx\"}")
+ rejected=false
+ _=validate(over.finish()) !badcommand: rejected=true
+ assert(rejected)
+ _=slash("xx",description,[group.finish()]) !badcommand: return
+ assert(false)
+
+test "all scalar option kinds, numeric choices and guild permission targets":
+ for kind in STRING..=ATTACHMENT:
+  arg=option(kind,"x","Description")?
+  assert(fields.kind(arg.finish())==kind)
+ one=number_choice("One",1.0)?
+ fraction=number_choice("Half",0.5)?
+ assert(json.obj_get(fraction.finish(),"value")=="0.5")
+ arg=option(INTEGER,"count","Count",choices=[one.finish()])?
+ assert(json.arr_get(json.obj_get(arg.finish(),"choices")?,0)?==one.finish())
+ target=guild_all_channels_id("18446744073709551615")?
+ assert(target=="18446744073709551614")
+ perm=permission(CHANNEL_PERMISSION,target,false)?
+ assert(perm=="{\"type\":3,\"id\":\"18446744073709551614\",\"permission\":false}")
+
+test "command names, length bounds, kind-specific fields and invalid option trees":
+ for invalid in ["","Bad","with space","Été","Δ","㊙","🐿","é","/",".","123456789012345678901234567890123","\x80"]:
+  _=slash(invalid,"Description") !badcommand: continue
+  assert(false)
+ for name in ["été_2026-1","世界","๒ไทยที่","हिन्दी","δ","lʼété","𐐨"]:
+  _=slash(name,"สวัสดี")?
+ implicit=validate("{\"na\\u006de\":\"ok\",\"description\":\"d\"}")?
+ assert(implicit.kind==CHAT_INPUT&&implicit.name=="ok"&&!implicit.global_only)
+ for extra in [
+  "\"type\":0","\"type\":2","\"handler\":0","\"handler\":1","\"na\\u006de\":\"x\"",
+  "\"name_localizations\":{\"fr\":\"A\"}","\"name_localizations\":{\"fr\":\"x\",\"f\\u0072\":\"y\"}",
+  "\"description_localizations\":{\"en\":\"d\"}","\"contexts\":[1,1]","\"integration_types\":[2]"
+ ]:
+  raw=f"{{\"name\":\"x\",\"description\":\"d\",{extra}}}"
+  _=validate(raw) !badcommand: continue
+  assert(false)
+ for extra in [
+  "0","6,\"choices\":[]","3,\"choices\":[],\"autocomplete\":true","1,\"required\":false",
+  "2,\"options\":[]","4,\"options\":[]","4,\"choices\":[{\"name\":\"x\",\"value\":1.5}]",
+  "5,\"autocomplete\":false","3,\"t\\u0079pe\":3"
+ ]:
+  raw=f"[{{\"name\":\"x\",\"description\":\"d\",\"type\":{extra}}}]"
+  assert(_options(raw,0)==none)
+ for invalid in ["{}","[]x","[],\"hidden\":true","[{}]"]: assert(_options(invalid,0)==none)
+ first=option(STRING,"a","d")?
+ first.add_raw("name_localizations","{\"fr\":\"x\"}")
+ for other in ["\"a\"","\"b\",\"required\":true","\"x\"","\"b\",\"name_localizations\":{\"fr\":\"x\"}","\"b\",\"name_localizations\":{\"de\":\"a\"}"]:
+  raw=f"[{first.finish()},{{\"type\":3,\"description\":\"d\",\"name\":{other}}}]"
+  assert(_options(raw,0)==none)
+ sub=option(SUB_COMMAND,"sub","d")?
+ mixed=f"[{first.finish()},{sub.finish()}]"
+ assert(_options(mixed,0)==none)
+ many=json.array()
+ for i..26:
+  name=f"x{i}"
+  arg=option(STRING,name,"x")?
+  many.add_raw(arg.finish())
+ assert(_options(many.finish(),0)==none)
+ assert(_options("[{\"type\":1,\"name\":\"sub\",\"description\":\"d\"}]",SUB_COMMAND)==none)
+ assert(_options("[{\"type\":3,\"name\":\"x\",\"description\":\"d\"}]",SUB_COMMAND_GROUP)==none)
+ _=command(USER_COMMAND,"View","invalid") !badcommand: return
+ assert(false)
+
+test "per-command overrides allow a reset and reject duplicates or bad targets":
+ assert(permissions()?=="{\"permissions\":[]}")
+ role=permission(ROLE_PERMISSION,"4",true)?
+ user=permission(USER_PERMISSION,"8",false)?
+ body=permissions([role.as_str(),user.as_str()])?
+ assert(json.arr_len(json.obj_get(body,"permissions")?)==2)
+ target=role.as_str()
+ for bad in [target,"{}","{\"type\":1,\"id\":\"1\",\"permission\":true,\"permission\":false}","{\"type\":3,\"id\":\"0\",\"permission\":true}","{\"type\":2,\"id\":\"5\",\"permission\":1}"]:
+  _=permissions([target,bad]) !badcommand: continue
+  assert(false)
+ too_many str[101]
+ for i..101: too_many[i]=target
+ _=permissions(too_many) !badcommand: return
+ assert(false)

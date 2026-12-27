@@ -1,0 +1,352 @@
+/// Discord message markup. All IDs are decimal strings, and times are Unix seconds.
+import _fields as fields
+import _state_data as data
+import _wire as wire
+import snowflake
+import state
+import std/json
+import std/str
+import std/unicode
+
+enum Kind: user nickname channel role game command emoji timestamp navigation
+
+/// Prefer .user for both users and members. .nickname emits the legacy spelling.
+mention(kind Kind,id str) Buf!badid|badformat uses alloc:
+ snowflake.valid(id) else badid
+ prefix=match kind:
+  .user: "@"
+  .nickname: "@!"
+  .channel: "#"
+  .role: "@&"
+  .game: "@$"
+  _: fail badformat
+ f"<{prefix}{id}>"
+
+_command(path str) bool:
+ count=0
+ for part in str.split_by(path,' '):
+  count++
+  if count>3||!fields.fits(part,1,32): return false
+  for c in part:
+   if c<128&&!('a'<=c<='z'||str.is_digit(c)||c in '-','_'): return false
+ count>0
+
+/// Pass a command name with up to two space-separated subcommand segments.
+command(path,id str) Buf!badid|badformat uses alloc:
+ snowflake.valid(id) else badid
+ _command(path) else badformat
+ f"</{path}:{id}>"
+
+_navigation(target,role_id str) bool:
+ if target=="linked-roles": return role_id==""||snowflake.valid(role_id)
+ role_id==""&&(target in "customize","browse","guide")
+
+navigation(target str,role_id str="") Buf!badformat uses alloc:
+ _navigation(target,role_id) else badformat
+ if role_id=="": f"<id:{target}>" else: f"<id:{target}:{role_id}>"
+
+_style(s str) bool: s in "t","T","d","D","f","F","s","S","R"
+
+timestamp(seconds int,style str="") Buf!badformat uses alloc:
+ if style=="": return f"<t:{seconds}>"
+ _style(style) else badformat
+ f"<t:{seconds}:{style}>"
+
+_custom(name,id str) bool:
+ if name==""||!snowflake.valid(id): return false
+ for c in name: if !str.is_alnum(c)&&c!='~': return false
+ true
+
+/// Leave a Unicode emoji intact, or format a custom emoji for use in message content.
+emoji(name str,id str="",animated bool=false) Buf!bademoji uses alloc:
+ if id==""||name=="":
+  !animated else bademoji
+  return reaction(name,id)?
+ _custom(name,id) else bademoji
+ if animated: f"<a:{name}:{id}>" else: f"<:{name}:{id}>"
+
+/// The reaction route percent-encodes this value. A deleted emoji may have only an ID.
+reaction(name str,id str="") Buf!bademoji uses alloc:
+ if id=="":
+  name!=""&&unicode.is_utf8_no_c0(name) else bademoji
+  return str.buf_from(name)
+ if name=="":
+  snowflake.valid(id) else bademoji
+  return str.buf_from(id)
+ _custom(name,id) else bademoji
+ f"{name}:{id}"
+
+/// A borrowed angle-bracket token. start is a byte offset into the original content.
+struct Token:
+ kind Kind
+ raw,id,name,style str
+ start uint
+ seconds int
+ animated bool
+
+struct Tokens: _text str,_pos uint,_kind ?Kind
+
+/// Scan markup in source order without allocating. Filter with .emoji for custom emoji.
+tokens(content str,kind ?Kind=none) Tokens: Tokens{content,0,kind}
+
+_parse(body str) ?Token:
+ if body.len<2: return none
+ if body[0] in '@','#':
+  kind=Kind.user
+  offset=1
+  if body[0]=='#': kind=Kind.channel
+  elif body[1] in '!','&','$':
+   offset=2
+   kind=if body[1]=='!': Kind.nickname elif body[1]=='&': Kind.role else: Kind.game
+  id=body[offset..]
+  if !snowflake.valid(id): return none
+  return Token{=kind id}
+ if body[0]=='/':
+  name,id=str.split_once(body[1..],":")?
+  if !_command(name)||!snowflake.valid(id): return none
+  return Token{kind=Kind.command =name id}
+ head,tail=str.split_once(body,":")?
+ match head:
+  ""|"a":
+   name,id=str.split_once(tail,":")?
+   if !_custom(name,id): return none
+   return Token{kind=Kind.emoji =id name animated=head=="a"}
+  "t":
+   style=""
+   if pair=str.split_once(tail,":"):
+    tail,style=pair
+    if !_style(style): return none
+   seconds=str.parse_i64_strict(tail) !_: return none
+   return Token{kind=Kind.timestamp =seconds style}
+  "id":
+   id=""
+   if pair=str.split_once(tail,":"):
+    tail,id=pair
+    if id=="": return none
+   if !_navigation(tail,id): return none
+   return Token{kind=Kind.navigation name=tail =id}
+  _: none
+
+Tokens.next() ?Token:
+ start=_text.len
+ while _pos<_text.len:
+  c=_text[_pos]
+  _pos++
+  if c=='<': start=_pos-1
+  elif c=='>'&&start<_pos:
+   at=start
+   start=_text.len
+   item=_parse(_text[at+1.._pos-1]) else continue
+   if kind=_kind: if kind!=item.kind: continue
+   item.start=at
+   item.raw=_text[at.._pos]
+   return item
+ none
+
+_nonempty(doc,key str) ?Buf uses alloc:
+ value=json.obj_get_str(doc,key)?
+ if value.len==0: return none
+ value
+
+/// Return username for current users and username#discriminator for legacy users.
+tag(user str) Buf!baduser uses alloc:
+ account=json.obj_get(user,"user")??user
+ name=_nonempty(account,"username") else baduser
+ if d=_nonempty(account,"discriminator"):
+  if d!="0":
+   d.len<=4 else baduser
+   _=str.parse_u64_strict(d) !_: fail baduser
+   name.push_byte('#')
+   name.push(d)
+ name
+
+/// Resolve nickname, global display name and username in order from User or Member JSON.
+display_name(user str,member str="") Buf!baduser uses alloc:
+ if nick=_nonempty(if member=="": user else: member,"nick"): return nick
+ account=json.obj_get(user,"user")??user
+ if global=_nonempty(account,"global_name"): return global
+ _nonempty(account,"username") else baduser
+
+_channel(channel str) ?Buf uses alloc:
+ if wire.number(channel,"type")==2: return none
+ _nonempty(channel,"name")
+
+_resolve(t Token,msg,guild str,cache ?*state.Cache) ?Buf uses alloc:
+ match t.kind:
+  .user|.nickname:
+   user=data.find(msg,"mentions",t.id)?
+   if t.kind==Kind.nickname:
+    if c=cache:
+     if member=c.member(guild,t.id):
+      if nick=_nonempty(member,"nick"): return nick
+   _nonempty(user,"username")
+  .channel:
+   if ch=data.find(msg,"mention_channels",t.id): return _channel(ch)
+   c=cache?
+   channel=c.channel(t.id)?
+   if owner=wire.field(channel,"guild_id"): if owner!=guild: return none
+   _channel(channel)
+  .role:
+   c=cache?
+   it=json.arr_iter(json.obj_get(msg,"mention_roles")?)
+   while role=it.next():
+    if wire.id(role)!=t.id: continue
+    entry=c.role(guild,t.id)?
+    if json.obj_get(entry,"mentionable")!="true": return none
+    return _nonempty(entry,"name")
+   none
+  _: none
+
+/// Render a Message's known mentions for display. Unknown markup stays verbatim.
+replace_mentions(message str,cache ?*state.Cache=none) Buf!badmessage uses alloc:
+ content=json.obj_get_str(message,"content") else badmessage
+ if !str.contains(content,"<"): return content
+ guild=wire.field(message,"guild_id")??""
+ if guild=="":
+  if c=cache:
+   if id=wire.field(message,"channel_id"):
+    if ch=c.channel(id): guild=wire.field(ch,"guild_id")??""
+ out=str.buf_with_cap(content.len)
+ offset=0
+ for item in tokens(content):
+  name=_resolve(item,message,guild,cache) else continue
+  out.push(content.as_str()[offset..item.start])
+  out.push_byte(if item.kind==Kind.channel: '#' else: '@')
+  out.push(name)
+  offset=item.start+item.raw.len
+ out.push(content.as_str()[offset..])
+ out
+
+test "user, legacy member, channel, role and game profile markup round trip":
+ cases=[(Kind.user,"<@42>"),(Kind.nickname,"<@!42>"),(Kind.channel,"<#42>"),(Kind.role,"<@&42>"),(Kind.game,"<@$42>")]
+ for pair in cases:
+  kind,expected=pair
+  text=mention(kind,"42")?
+  assert(text.as_str()==expected)
+  it=tokens(text)
+  item=it.next()?
+  assert(item.kind==kind&&item.id=="42"&&item.raw==expected&&item.start==0)
+  assert(it.next()==none)
+ rejected=0
+ _=mention(Kind.user,"-1") !badid: rejected++
+ _=mention(Kind.command,"1") !badformat: rejected++
+ assert(rejected==2)
+
+test "command mentions accept a command, optional group and subcommand":
+ for name in ["ping","new post","été manage group_2"]:
+  text=command(name,"18446744073709551615")?
+  assert(text.as_str()==f"</{name}:18446744073709551615>")
+  it=tokens(text)
+  item=it.next()?
+  assert(item.kind==Kind.command&&item.id=="18446744073709551615"&&item.name==name)
+ for name in ["","a b c d","aa  bb","Upper","a:b","a>b","a/b","123456789012345678901234567890123","\xff"]:
+  _=command(name,"1") catch {badformat: continue}?
+  assert(false)
+ _=command("name","0") !badid: return
+ assert(false)
+
+test "timestamps support every current style and negative Unix seconds":
+ plain=timestamp(0)?
+ assert(plain=="<t:0>")
+ for style in ["","t","T","d","D","f","F","s","S","R"]:
+  text=timestamp(-123,style)?
+  it=tokens(text)
+  item=it.next()?
+  assert(item.kind==Kind.timestamp&&item.seconds==-123&&item.style==style)
+ _=timestamp(1,"r") !badformat: return
+ assert(false)
+
+test "guild navigation links and the optional linked role ID":
+ for name in ["customize","browse","guide","linked-roles"]:
+  text=navigation(name)?
+  assert(text.as_str()==f"<id:{name}>")
+  it=tokens(text)
+  item=it.next()?
+  assert(item.kind==Kind.navigation&&item.name==name&&item.id=="")
+ specific=navigation("linked-roles","123")?
+ it=tokens(specific)
+ link=it.next()?
+ assert(link.raw=="<id:linked-roles:123>"&&link.id=="123")
+ rejected=0
+ _=navigation("browse","1") !badformat: rejected++
+ _=navigation("linked-roles","0") !badformat: rejected++
+ _=navigation("missing") !badformat: rejected++
+ assert(rejected==3)
+
+test "Unicode, custom and animated emoji for content and reaction routes":
+ standard=emoji("👩🏽‍🚀")?
+ api=reaction("👩🏽‍🚀")?
+ assert(standard==api.as_str()&&standard=="👩🏽‍🚀")
+ static=emoji("quokka_1","123")?
+ animated=emoji("quokka_1","123",true)?
+ assert(static=="<:quokka_1:123>"&&animated=="<a:quokka_1:123>")
+ key=reaction("quokka_1","123")?
+ deleted=reaction("","42")?
+ assert(key=="quokka_1:123"&&deleted=="42")
+ rejected=0
+ _=reaction("") !bademoji: rejected++
+ _=reaction("","-1") !bademoji: rejected++
+ _=reaction("bad:name","1") !bademoji: rejected++
+ _=emoji("x","0") !bademoji: rejected++
+ _=emoji("x",animated=true) !bademoji: rejected++
+ _=emoji("\xff") !bademoji: rejected++
+ assert(rejected==6)
+
+test "custom emoji extraction retains order, repetitions, aliases and byte offsets":
+ text="🐿️ <@42> <:one:1><a:two~1:2> <:one:1>"
+ count=0
+ for item in tokens(text,Kind.emoji):
+  assert(item.kind==Kind.emoji)
+  assert(text[item.start..item.start+item.raw.len]==item.raw)
+  if count==1: assert(item.animated&&item.id=="2"&&item.name=="two~1")
+  else: assert(!item.animated&&item.id=="1"&&item.name=="one")
+  count++
+ assert(count==3)
+
+test "scan skips malformed tokens and recovers after nested brackets":
+ text="<> <@> <@&> <@!0> <#01> </a b c d:1> </a> <:no id:5> <a::9> <t:s> <t:1:> <t:1:R:R> <id:x> <id:linked-roles:> <id:guide:5> <unexpected:3> <<@8> <incomplete"
+ it=tokens(text)
+ item=it.next()?
+ assert(item.id=="8"&&item.kind==Kind.user&&it.next()==none)
+
+test "legacy tags preserve digits, user display names and nicknames decode escaped text":
+ user="{\"username\":\"alex\",\"discriminator\":\"0001\",\"global_name\":\"A\\u006cex\"}"
+ member="{\"nick\":\"Al \\\"Q\\\"\",\"user\":{\"username\":\"new\",\"discriminator\":\"0\"}}"
+ old=tag(user)?
+ current=tag(member)?
+ display=display_name(user)?
+ nick=display_name(member)?
+ separate=display_name(user,"{\"nick\":\"a\"}")?
+ fallback=display_name("{\"username\":\"alex\",\"global_name\":null}")?
+ assert(old=="alex#0001"&&current=="new"&&display=="Alex")
+ assert(nick=="Al \"Q\""&&separate=="a"&&fallback=="alex")
+ rejected=0
+ _=tag("{}") !baduser: rejected++
+ _=tag("{\"username\":\"x\",\"discriminator\":\"abc\"}") !baduser: rejected++
+ _=display_name("{\"global_name\":\"\"}") !baduser: rejected++
+ assert(rejected==3)
+
+test "replacement uses JSON mentions and cached nicknames, roles and channels":
+ msg="{\"channel_id\":\"10\",\"content\":\"<@1> <@!1> <@!3> <@2> <@&5> <@&6> <@&7> <#10> <#20> <#30> <#40> <a:x:1>!\",\"mentions\":[{\"id\":\"1\",\"username\":\"user\"},{\"id\":\"3\",\"username\":\"other\"}],\"mention_roles\":[\"5\",\"6\"],\"mention_channels\":[{\"id\":\"30\",\"name\":\"news\",\"type\":0}]}"
+ plain=replace_mentions(msg)?
+ assert(plain=="@user @user @other <@2> <@&5> <@&6> <@&7> <#10> <#20> #news <#40> <a:x:1>!")
+ cache=state.cache()
+ cache.apply("GUILD_CREATE","{\"id\":\"9\",\"members\":[{\"user\":{\"id\":\"1\"},\"nick\":\"<@3>\"}],\"roles\":[{\"id\":\"5\",\"name\":\"staff\",\"mentionable\":true},{\"id\":\"6\",\"name\":\"private\",\"mentionable\":false},{\"id\":\"7\",\"name\":\"omitted\",\"mentionable\":true}],\"channels\":[{\"id\":\"10\",\"guild_id\":\"9\",\"name\":\"chat\",\"type\":0},{\"id\":\"20\",\"name\":\"voice\",\"type\":2}]}")?
+ rich=replace_mentions(msg,&cache)?
+ assert(rich=="@user @<@3> @other <@2> @staff <@&6> <@&7> #chat <#20> #news <#40> <a:x:1>!")
+
+test "replacement preserves unknown markup, code points and plain content":
+ msg="{\"content\":\"Hi 👋 <@7><@!7> and <@8>!\",\"mentions\":[{\"id\":\"7\",\"username\":\"Q\\u0020Q\"}]}"
+ text=replace_mentions(msg)?
+ assert(text=="Hi 👋 @Q Q@Q Q and <@8>!")
+ plain=replace_mentions("{\"content\":\"plain\\ntext\"}")?
+ assert(plain=="plain\ntext")
+ _=replace_mentions("{}") !badmessage: return
+ assert(false)
+
+test "a cached channel from another guild needs explicit message metadata":
+ cache=state.cache()
+ cache.apply("GUILD_CREATE","{\"id\":\"7\",\"channels\":[{\"id\":\"2\",\"guild_id\":\"7\",\"name\":\"private\",\"type\":0}]}")?
+ own=replace_mentions("{\"guild_id\":\"7\",\"content\":\"<#2>\"}",&cache)?
+ other=replace_mentions("{\"guild_id\":\"8\",\"content\":\"<#2>\"}",&cache)?
+ assert(own=="#private"&&other=="<#2>")

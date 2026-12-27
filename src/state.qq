@@ -1,0 +1,930 @@
+/// Optional per-shard cache. Views borrow the cache until its next mutation.
+import std/json
+import std/map
+import std/owned_map: OwnedStrMap
+import std/owned_set: OwnedStrSet
+import std/collections
+import std/str
+import _state_data as data
+import _fields as fields
+import _wire as wire
+import permissions as perms
+import snowflake
+
+struct _GuildEvent: id,unavailable str
+struct _ChannelEvent: id,guild_id str
+struct _Chunk: guild_id,members,presences str
+struct _VoiceUpdate: guild_id,user_id,channel_id str
+struct _Parent: id uint
+struct _Guild:
+ raw Buf
+ members,presences,voices OwnedStrMap<Buf>
+ // IDs are local to this guild. A nonzero value is a thread’s parent ID.
+ channels OwnedStrMap<_Parent>
+ count_at,total uint
+ // Only populated threads need a visit when a member leaves.
+ populated OwnedStrSet
+
+// IDs link the retained messages in arrival order, independent of hash table slots.
+struct _Message: prev,next uint,raw Buf
+struct _Channel:
+ guild,raw Buf
+ members OwnedStrMap<Buf>
+ messages map.Map<uint,_Message>
+ first,last,latest_at uint
+
+_channel() _Channel: .{messages=map.new<uint,_Message>()}
+
+struct Cache:
+ _me Buf
+ _guilds OwnedStrMap<_Guild>
+ _channels OwnedStrMap<_Channel>
+ _limit uint
+
+/// Message retention is off by default. A positive limit applies independently per channel.
+cache(messages_per_channel uint=0) Cache: .{_limit=messages_per_channel}
+
+Cache.me() str: _me.as_str()
+/// Member, presence, voice, channel and thread collections live in separate indexes.
+Cache.guild(id str) ?str:
+ g=_guilds.get_ref(id)?
+ if g.raw.len==0: return none
+ g.raw.as_str()
+
+Cache.channel(id str) ?str:
+ c=_channels.get_ref(id)?
+ if c.raw.len==0: return none
+ c.raw.as_str()
+
+Cache.member(guild_id,user_id str) ?str:
+ g=_guilds.get_ref(guild_id)?
+ user=g.members.get_ref(user_id)?
+ user.as_str()
+
+Cache.voice_state(guild_id,user_id str) ?str:
+ g=_guilds.get_ref(guild_id)?
+ voice=g.voices.get_ref(user_id)?
+ voice.as_str()
+
+Cache.presence(guild_id,user_id str) ?str:
+ g=_guilds.get_ref(guild_id)?
+ p=g.presences.get_ref(user_id)?
+ p.as_str()
+
+/// Forget a cached presence without removing its member or voice state.
+Cache.remove_presence(guild_id,user_id str) bool uses alloc:
+ g=_guilds.get_mut(guild_id) else return false
+ g.presences.remove(user_id)
+
+Cache.role(guild_id,role_id str) ?str: data.find(guild(guild_id)?,"roles",role_id)
+Cache.emoji(guild_id,emoji_id str) ?str: data.find(guild(guild_id)?,"emojis",emoji_id)
+Cache.sticker(guild_id,sticker_id str) ?str: data.find(guild(guild_id)?,"stickers",sticker_id)
+
+/// Merge one custom emoji. GUILD_EMOJIS_UPDATE replaces the entire list.
+Cache.set_emoji(guild_id,doc str)!badevent uses alloc:
+ g=_guilds.get_mut(guild_id) else badevent
+ id=wire.field(doc) else badevent
+ g.replace(data.edit(g.raw.as_str(),"emojis",id,doc)?)
+
+Cache.remove_emoji(guild_id,emoji_id str) bool!badevent uses alloc:
+ g=_guilds.get_mut(guild_id) else return false
+ if data.find(g.raw.as_str(),"emojis",emoji_id)==none: return false
+ g.replace(data.edit(g.raw.as_str(),"emojis",emoji_id,"")?)
+ true
+
+Cache.thread_member(thread_id,user_id str) ?str:
+ thread=_channels.get_ref(thread_id)?
+ m=thread.members.get_ref(user_id)?
+ m.as_str()
+
+Cache.message(channel_id,message_id str) ?str:
+ ch=_channels.get_ref(channel_id)?
+ mid=snowflake.parse(message_id) !_: return none
+ m=ch.messages.get_ref(mid)?
+ m.raw.as_str()
+
+/// Announcement, public and private thread channels.
+is_thread(raw str) bool: (wire.number(raw,"type")??0) in 10,11,12
+
+/// Parent permissions apply to threads. Channel JSON may omit guild_id in a guild snapshot.
+Cache.permissions(user_id,channel_id str) uint!missing|badpermissions uses alloc io:
+ ch=_channels.get_ref(channel_id) else missing
+ ch.raw.len>0 else missing
+ gid=ch.guild.as_str()
+ g=guild(gid) else missing
+ m=member(gid,user_id) else missing
+ raw=ch.raw.as_str()
+ if is_thread(raw):
+  parent=wire.field(raw,"parent_id") else missing
+  p=_channels.get_ref(parent) else missing
+  p.guild.as_str()==gid&&p.raw.len>0 else missing
+  raw=p.raw.as_str()
+ perms.resolve(g,m,raw,user_id)?
+
+Cache.color(guild_id,user_id str) uint!missing|badpermissions uses alloc:
+ g=guild(guild_id) else missing
+ m=member(guild_id,user_id) else missing
+ perms.color(g,m)?
+
+_Guild.replace(next Buf) uses alloc:
+ raw.close()
+ raw=next
+ count_at=0
+
+// A guild's roles and expressions can dwarf a member event. Keep the counter at the end.
+_Guild.count(adding bool)!badevent uses alloc:
+ if count_at==0:
+  total=wire.number(raw,"member_count") else return
+  replace(data.field(raw,"member_count","0")?)
+  count_at=raw.len-2
+ if adding:
+  if total<0xffff_ffff_ffff_ffff: total+=1
+ elif total>0: total-=1
+ raw.truncate(count_at)
+ raw.push_u64(total)
+ raw.push_byte('}')
+
+_Guild.member_event(event,doc,user,id str)!badevent uses alloc:
+ match event:
+  "GUILD_MEMBER_REMOVE":
+   had=members.remove(id)
+   _=presences.remove(id)
+   _=voices.remove(id)
+   // An uncached member may leave a partially populated guild.
+   if had||members.len()<(if count_at==0: wire.number(raw,"member_count")??0 else: total): count(false)?
+  "GUILD_MEMBER_ADD"|"GUILD_MEMBER_UPDATE":
+   joined=event=="GUILD_MEMBER_ADD"&&!members.has(id)
+   data.set(&members,id,doc)?
+   if joined: count(true)?
+  "PRESENCE_UPDATE":
+   data.set(&presences,id,doc)?
+   if prior=members.get_ref(id):
+    changes=json.obj_iter(user)
+    _=changes.next()
+    if changes.next()==none: return
+    full=data.merge(json.obj_get(prior.as_str(),"user")??"{}",user)?
+    patched=data.field(prior.as_str(),"user",full)?
+    members.set(id,patched)
+   elif json.obj_get(doc,"status")!="\"offline\"":
+    partial=json.object()
+    partial.add_raw("user",user)
+    members.set(id,partial.into_buf())
+  _: {}
+
+_Guild.update(event,doc str)!badevent uses alloc:
+ match event:
+  "GUILD_UPDATE"|"GUILD_DELETE":
+   replace(data.merge(raw,doc,true)?)
+  "GUILD_ROLE_CREATE"|"GUILD_ROLE_UPDATE":
+   role=json.obj_get(doc,"role") else badevent
+   id=wire.field(role) else badevent
+   replace(data.edit(raw,"roles",id,role)?)
+  "GUILD_ROLE_DELETE":
+   id=wire.field(doc,"role_id") else badevent
+   replace(data.edit(raw,"roles",id,"")?)
+  "GUILD_EMOJIS_UPDATE"|"GUILD_STICKERS_UPDATE":
+   key=if event=="GUILD_EMOJIS_UPDATE": "emojis" else: "stickers"
+   list=json.obj_get(doc,key) else badevent
+   list[0]=='[' else badevent
+   replace(data.field(raw,key,list)?)
+  _: {}
+
+_guild_event(doc str) (str,bool)!badevent uses alloc:
+ event=fields.read<_GuildEvent>(doc) else badevent
+ id=wire.id(event.id) else badevent
+ (id,data.unavailable(event.unavailable)?)
+
+// Only a placeholder known solely from a message can acquire an owner.
+_Channel.accepts(gid str) bool: guild.as_str()==gid||guild.len==0&&raw.len==0
+
+// Return the channel ID, optional guild ID and quoted channel ID for last_message_id.
+_channel_event(doc str,channels const *OwnedStrMap<_Channel>) (str,str,str)!badevent uses alloc:
+ event=fields.read<_ChannelEvent>(doc) else badevent
+ id=wire.id(event.id) else badevent
+ if event.guild_id=="": return (id,"",event.id)
+ gid=wire.id(event.guild_id) else badevent
+ if ch=channels.get_ref(id): ch.accepts(gid) else badevent
+ (id,gid,event.id)
+
+_parent(doc,gid str,channels const *OwnedStrMap<_Channel>) uint!badevent:
+ parent=wire.unquote(json.obj_get(doc,"parent_id")??"") else badevent
+ id=snowflake.parse(parent) !_: fail badevent
+ if ch=channels.get_ref(parent): ch.accepts(gid) else badevent
+ id
+
+_Guild.track(id str,ch const *_Channel) uses alloc:
+ if ch.members.is_empty(): _=populated.remove(id)
+ else: _=populated.add(id)
+
+_Guild.unindex(id str):
+ _=channels.remove(id)
+ _=populated.remove(id)
+
+// Stage borrowed views for validation. Only accepted rows are copied into the cache.
+_channels_from(list,gid str,threads bool,existing const *OwnedStrMap<_Channel>,index *OwnedStrMap<_Parent>,rows *Vec<(str,str)>)!badevent uses alloc:
+ it=json.arr_iter(list)
+ while entry=it.next():
+  id,owner=json.obj_get_pair(entry,"id","guild_id") else badevent
+  key=wire.id(id) else badevent
+  owner==""||wire.id(owner)==gid else badevent
+  if old=existing.get_ref(key): old.accepts(gid) else badevent
+  parent=0
+  if threads:
+   is_thread(entry) else badevent
+   if member=json.obj_get(entry,"member"):
+    if member!="null":
+     member[0]=='{' else badevent
+     if user=json.obj_get(member,"user_id"): wire.id(user)!=none else badevent
+   parent=_parent(entry,gid,existing)?
+  !index.has(key) else badevent
+  index.set(key,.{parent})
+  rows.push((key,entry))
+ it.ok() else badevent
+
+// Preserve the message window and other users' thread membership across a resync.
+_Channel.install(gid,doc,me,reported str,parent uint)!badevent uses alloc:
+ if guild.len==0: guild.push(gid)
+ raw.clear()
+ raw.push(doc)
+ latest_at=0
+ if parent==0: return
+ if reported!="":
+  current=if me=="": _thread_user(reported,me)? else: me
+  thread_update(reported,current)?
+  return
+ if me!="": _=members.remove(me)
+ if member=json.obj_get(doc,"member"):
+  if member!="null":
+   who=wire.field(member,"user_id")??me
+   if who!="": members.set(who,str.buf_from(member))
+
+_discard(gid str,guilds const *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,keep const *OwnedStrMap<_Parent>):
+ if old=guilds.get_ref(gid):
+  for id,_ in old.channels:
+   if !keep.has(id): _=channels.remove(id)
+
+_reset(gid str,guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>):
+ empty OwnedStrMap<_Parent>
+ _discard(gid,guilds,channels,&empty)
+ _=guilds.remove(gid)
+
+Cache._create(doc str)!badevent uses alloc:
+ parts=data.snapshot(doc)?
+ gid=parts.id
+ if parts.unavailable:
+  _guilds.get_or_put(gid,.{}).update("GUILD_DELETE",doc)?
+  return
+ g=_Guild{}
+ data.load(&g.members,parts.members)?
+ data.load(&g.presences,parts.presences)?
+ data.load(&g.voices,parts.voices,true)?
+ rows Vec<(str,str)>
+ if parts.channels!="": _channels_from(parts.channels,gid,false,&_channels,&g.channels,&rows)?
+ if parts.threads!="": _channels_from(parts.threads,gid,true,&_channels,&g.channels,&rows)?
+ g.replace(parts.raw.take())
+ _discard(gid,&_guilds,&_channels,&g.channels)
+ me_id=str.buf_from(wire.field(_me)??"")
+ for row in rows:
+  id,entry=row
+  ch=_channels.get_or_put_with(id,_channel)
+  ch.install(gid,entry,me_id,"",(g.channels.get(id)??_Parent{}).id)?
+  if !ch.members.is_empty(): g.track(id,ch)
+ _guilds.set(gid,g)
+
+_Channel.replace(next Buf) uses alloc:
+ raw.close()
+ raw=next
+ latest_at=0
+
+_Channel.latest(mid str)!badevent uses alloc:
+ if raw.len==0: return
+ if latest_at==0:
+  replace(data.field(raw,"last_message_id",mid)?)
+  latest_at=raw.len-mid.len-1
+ else:
+  raw.truncate(latest_at)
+  raw.push(mid)
+  raw.push_byte('}')
+
+_Channel.erase(id uint) Buf uses alloc:
+ m=messages.get_mut(id) else return str.buf_new()
+ prev=m.prev
+ next=m.next
+ payload=m.raw.take()
+ _=messages.remove(id)
+ if prev==0: first=next
+ elif before=messages.get_mut(prev): before.next=next
+ if next==0: last=prev
+ elif after=messages.get_mut(next): after.prev=prev
+ payload
+
+_numeric(text str) uint!badevent:
+ id=wire.unquote(text) else badevent
+ snowflake.parse(id) !_: fail badevent
+
+_Channel.record(event,doc,mid str,limit uint)!badevent uses alloc:
+ if event=="MESSAGE_DELETE_BULK":
+  ids Vec<uint>
+  it=json.arr_iter(mid)
+  while item=it.next(): ids.push(_numeric(item)?)
+  it.ok() else badevent
+  for id in ids: _=erase(id)
+  return
+ id=_numeric(mid)?
+ if event=="MESSAGE_DELETE":
+  _=erase(id)
+  return
+ if old=messages.get_mut(id):
+  merged=data.merge(old.raw.as_str(),doc)?
+  before=old.prev
+  after=old.next
+  messages.set(id,.{before,after,merged})
+  return
+ if event!="MESSAGE_CREATE": return
+ payload=if messages.len==limit: erase(first) else: str.buf_new()
+ // Reuse an evicted buffer of similar size without retaining outlier payloads.
+ if payload.cap<doc.len||payload.cap>doc.len*2:
+  payload.close()
+  payload=str.buf_from(doc)
+ else:
+  payload.clear()
+  payload.push(doc)
+ if tail=messages.get_mut(last): tail.next=id
+ else: first=id
+ messages.set(id,.{prev=last raw=payload})
+ last=id
+
+_thread_user(doc,me str) str!badevent:
+ if raw=json.obj_get(doc,"user_id"):
+  id=wire.id(raw) else badevent
+  return id
+ me!=""&&doc.len>0&&doc[0]=='{' else badevent
+ me
+
+_Channel.thread_update(doc,me str)!badevent uses alloc:
+ id=_thread_user(doc,me)?
+ data.set(&members,id,doc)?
+ if id==me&&raw.len>0:
+  merged=members.get_ref(id) else badevent
+  next=data.field(raw,"member",merged.as_str())?
+  replace(next)
+
+_Channel.remove_user(id,me str)!badevent uses alloc:
+ if members.remove(id)&&id==me&&raw.len>0:
+  replace(data.field(raw,"member","null")?)
+
+struct _Addition: id,raw,member,presence str
+
+_thread_members(channels *OwnedStrMap<_Channel>,guilds *OwnedStrMap<_Guild>,id,doc,me str,single bool)!badevent uses alloc:
+ ch=channels.get_mut(id) else return
+ if ch.raw.len==0: return
+ is_thread(ch.raw) else badevent
+ if single:
+  ch.thread_update(doc,me)?
+  if g=guilds.get_mut(ch.guild.as_str()): g.track(id,ch)
+  return
+ added Vec<_Addition>
+ add=json.arr_iter(json.obj_get(doc,"added_members")??"[]")
+ while item=add.next():
+  user=_thread_user(item,me)?
+  member,presence=json.obj_get_pair(item,"member","presence") else badevent
+  if member!="":
+   member[0]=='{' else badevent
+   if nested=json.obj_get(member,"user"): wire.field(nested)==user else badevent
+  if presence=="null": presence=""
+  if presence!="": wire.user(presence)==user else badevent
+  added.push(.{user,item,member,presence})
+ add.ok() else badevent
+ removed Vec<str>
+ remove=json.arr_iter(json.obj_get(doc,"removed_member_ids")??"[]")
+ while item=remove.next():
+  user=wire.id(item) else badevent
+  removed.push(user)
+ remove.ok() else badevent
+ if count=json.obj_get(doc,"member_count"):
+  wire.number(doc,"member_count")!=none else badevent
+  ch.replace(data.field(ch.raw.as_str(),"member_count",count)?)
+ for row in added:
+  ch.thread_update(row.raw,me)?
+  if g=guilds.get_mut(ch.guild.as_str()):
+   if row.member!="": data.set(&g.members,row.id,row.member)?
+   if row.presence!="": data.set(&g.presences,row.id,row.presence)?
+ for user in removed: ch.remove_user(user,me)?
+ if g=guilds.get_mut(ch.guild.as_str()): g.track(id,ch)
+
+_forget_user(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,gid,uid,me str)!badevent uses alloc:
+ g=guilds.get_mut(gid) else return
+ stale Vec<Buf>
+ for id in g.populated:
+  if ch=channels.get_mut(id):
+   ch.remove_user(uid,me)?
+   if !ch.members.is_empty(): continue
+  stale.push(str.buf_from(id))
+ for id in stale.into_iter(): _=g.populated.remove(id)
+
+Cache._sync(doc str)!badevent uses alloc:
+ gid=wire.field(doc,"guild_id") else badevent
+ parents=collections.u64_set()
+ ids=json.obj_get(doc,"channel_ids")
+ if list=ids:
+  it=json.arr_iter(list)
+  while item=it.next(): _=parents.add(_numeric(item)?)
+  it.ok() else badevent
+ all=ids==none
+ threads=json.obj_get(doc,"threads") else badevent
+ rows Vec<(str,str)>
+ next OwnedStrMap<_Parent>
+ _channels_from(threads,gid,true,&_channels,&next,&rows)?
+ if !all:
+  for _,parent in next: parents.has(parent.id) else badevent
+ me_id=str.buf_from(wire.field(_me)??"")
+ joined OwnedStrMap<str>
+ it=json.arr_iter(json.obj_get(doc,"members")??"[]")
+ while member=it.next():
+  id=wire.field(member) else badevent
+  who=_thread_user(member,me_id)?
+  next.has(id)&&(me_id.len==0||who==me_id.as_str()) else badevent
+  joined.set(id,member)
+ it.ok() else badevent
+ _install_sync(&_guilds,&_channels,gid,me_id,&parents,all,&next,&joined,rows.as_slice())?
+
+_purge(g *_Guild,channels *OwnedStrMap<_Channel>,remove Fn(str,uint) bool) uses alloc:
+ stale Vec<Buf>
+ for id,parent in g.channels:
+  if remove(id,parent.id): stale.push(str.buf_from(id))
+ for id in stale.into_iter():
+  g.unindex(id)
+  _=channels.remove(id)
+
+_install_sync(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,gid,me str,parents const *collections.U64Set,all bool,next const *OwnedStrMap<_Parent>,joined const *OwnedStrMap<str>,rows const [](str,str))!badevent uses alloc:
+ g=guilds.get_or_put(gid,.{})
+ _purge(g,channels,|id,p|p!=0&&(all||parents.has(p))&&!next.has(id))
+ for row in rows:
+  id,entry=row
+  parent=next.get(id) else badevent
+  ch=channels.get_or_put_with(id,_channel)
+  ch.install(gid,entry,me,joined.get(id)??"",parent.id)?
+  g.track(id,ch)
+  g.channels.set(id,parent)
+
+_remove(channels *OwnedStrMap<_Channel>,guilds *OwnedStrMap<_Guild>,id str,parent uint,owner str=""):
+ gid=if ch=channels.get_ref(id): ch.guild.as_str() else: owner
+ if g=guilds.get_mut(gid):
+  g.unindex(id)
+  if parent!=0: _purge(g,channels,|key,p|p==parent)
+  elif g.raw.len==0&&g.channels.is_empty(): _=guilds.remove(gid)
+ _=channels.remove(id)
+
+_update_channel(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,doc,me str)!badevent uses alloc:
+ id,incoming,cid=_channel_event(doc,channels)?
+ gid=incoming
+ next=str.buf_new()
+ if old=channels.get_ref(id):
+  if gid=="": gid=old.guild.as_str()
+  next=data.merge(old.raw.as_str(),doc)?
+ else: next.push(doc)
+ parent=0
+ if is_thread(next):
+  parent=_parent(next,gid,channels)?
+  if metadata=json.obj_get(next,"thread_metadata"):
+   if json.obj_get(metadata,"archived")=="true":
+    _remove(channels,guilds,id,0)
+    return
+  if member=json.obj_get(doc,"member"):
+   if member!="null"&&(me!=""||json.obj_get(member,"user_id")!=none): _=_thread_user(member,me)?
+ ch=channels.get_or_put_with(id,_channel)
+ if incoming!=""&&ch.guild.len==0: ch.guild.push(incoming)
+ if ch.guild.len>0: guilds.get_or_put(ch.guild.as_str(),.{}).channels.set(id,.{parent})
+ ch.replace(next)
+ if parent!=0:
+  if member=json.obj_get(doc,"member"):
+   if member=="null": _=ch.members.remove(me)
+   elif me!=""||json.obj_get(member,"user_id")!=none: ch.thread_update(member,me)?
+  if g=guilds.get_mut(ch.guild.as_str()): g.track(id,ch)
+  if json.obj_get(doc,"newly_created")=="true":
+   pid=wire.field(doc,"parent_id") else return
+   forum=channels.get_mut(pid) else return
+   if (wire.number(forum.raw.as_str(),"type")??0) in 15,16: forum.latest(cid)?
+
+Cache._ready(doc str)!badevent uses alloc:
+ user=json.obj_get(doc,"user") else badevent
+ wire.field(user)!=none else badevent
+ guilds OwnedStrMap<_Guild>
+ it=json.arr_iter(json.obj_get(doc,"guilds")??"[]")
+ while entry=it.next():
+  gid,_=_guild_event(entry)?
+  guilds.set(gid,.{raw=str.buf_from(entry)})
+ it.ok() else badevent
+ channels OwnedStrMap<_Channel>
+ if private=json.obj_get(doc,"private_channels"):
+  dm=json.arr_iter(private)
+  while item=dm.next():
+   id=wire.field(item) else badevent
+   ch=_channel()
+   ch.raw.push(item)
+   channels.set(id,ch)
+  dm.ok() else badevent
+ _me.clear()
+ _me.push(user)
+ _guilds.close()
+ _guilds=guilds
+ _channels.close()
+ _channels=channels
+
+/// Apply the name and d value of a Gateway dispatch. Ignore uncached event kinds.
+Cache.apply(name,doc str)!badevent uses alloc:
+ match name:
+  "READY": _ready(doc)?
+  "USER_UPDATE":
+   id=wire.field(doc) else badevent
+   _me.len==0||wire.field(_me)==id else badevent
+   next=data.merge(_me,doc)?
+   _me.close()
+   _me=next
+  "GUILD_CREATE": _create(doc)?
+  "GUILD_UPDATE"|"GUILD_DELETE":
+   gid,unavailable=_guild_event(doc)?
+   if name=="GUILD_DELETE"&&!unavailable: _reset(gid,&_guilds,&_channels)
+   else: _guilds.get_or_put(gid,.{}).update(name,doc)?
+  "GUILD_MEMBER_ADD"|"GUILD_MEMBER_UPDATE"|"GUILD_MEMBER_REMOVE"|"PRESENCE_UPDATE":
+   owner,user=json.obj_get_pair(doc,"guild_id","user") else badevent
+   gid=wire.id(owner) else badevent
+   g=_guilds.get_mut(gid) else return
+   id=wire.field(user) else badevent
+   g.member_event(name,doc,user,id)?
+   if name=="GUILD_MEMBER_REMOVE"&&!g.populated.is_empty():
+    me_id=str.buf_from(wire.field(_me)??"")
+    _forget_user(&_guilds,&_channels,gid,id,me_id)?
+  "VOICE_STATE_UPDATE":
+   v=fields.read<_VoiceUpdate>(doc) else badevent
+   if v.guild_id in "","null": return
+   gid=wire.id(v.guild_id) else badevent
+   g=_guilds.get_mut(gid) else return
+   id=wire.id(v.user_id) else badevent
+   if v.channel_id=="null": _=g.voices.remove(id)
+   else:
+    wire.id(v.channel_id)!=none else badevent
+    data.set(&g.voices,id,doc)?
+  "GUILD_MEMBERS_CHUNK":
+   chunk=fields.read<_Chunk>(doc) else badevent
+   gid=wire.id(chunk.guild_id) else badevent
+   g=_guilds.get_mut(gid) else return
+   entries=data.chunk(chunk.members)?
+   statuses=data.chunk(chunk.presences)?
+   for row in entries: data.set(&g.members,row.0,row.1)?
+   for row in statuses: data.set(&g.presences,row.0,row.1)?
+  "GUILD_ROLE_CREATE"|"GUILD_ROLE_UPDATE"|"GUILD_ROLE_DELETE"|"GUILD_EMOJIS_UPDATE"|"GUILD_STICKERS_UPDATE":
+   gid=wire.field(doc,"guild_id") else badevent
+   g=_guilds.get_mut(gid) else return
+   g.update(name,doc)?
+  "CHANNEL_CREATE"|"CHANNEL_UPDATE"|"THREAD_CREATE"|"THREAD_UPDATE"|"VOICE_CHANNEL_STATUS_UPDATE"|"VOICE_CHANNEL_START_TIME_UPDATE":
+   uid=str.buf_from(wire.field(_me)??"")
+   _update_channel(&_guilds,&_channels,doc,uid)?
+  "CHANNEL_DELETE"|"THREAD_DELETE":
+   id,owner,_=_channel_event(doc,&_channels)?
+   parent=if name=="CHANNEL_DELETE": snowflake.parse(id) !_: fail badevent else: 0
+   _remove(&_channels,&_guilds,id,parent,owner)
+  "CHANNEL_PINS_UPDATE":
+   id=wire.field(doc,"channel_id") else badevent
+   ch=_channels.get_mut(id) else return
+   if ch.raw.len==0: return
+   next=data.field(ch.raw.as_str(),"last_pin_timestamp",json.obj_get(doc,"last_pin_timestamp")??"null")?
+   ch.replace(next)
+  "THREAD_LIST_SYNC": _sync(doc)?
+  "THREAD_MEMBER_UPDATE"|"THREAD_MEMBERS_UPDATE":
+   id,_,_=_channel_event(doc,&_channels)?
+   uid=str.buf_from(wire.field(_me)??"")
+   _thread_members(&_channels,&_guilds,id,doc,uid,name=="THREAD_MEMBER_UPDATE")?
+  "MESSAGE_CREATE"|"MESSAGE_UPDATE"|"MESSAGE_DELETE"|"MESSAGE_DELETE_BULK":
+   if _limit==0&&(name!="MESSAGE_CREATE"||_channels.is_empty()): return
+   key=if name=="MESSAGE_DELETE_BULK": "ids" else: "id"
+   cid,mid=json.obj_get_pair(doc,"channel_id",key) else badevent
+   id=wire.id(cid) else badevent
+   if ch=_channels.get_mut(id):
+    if _limit!=0: ch.record(name,doc,mid,_limit)?
+    elif wire.id(mid)==none: fail badevent
+    if name=="MESSAGE_CREATE": ch.latest(mid)?
+    elif ch.raw.len==0&&ch.messages.len==0: _remove(&_channels,&_guilds,id,0)
+   elif name=="MESSAGE_CREATE"&&_limit!=0:
+    next=_channel()
+    next.guild.push(wire.field(doc,"guild_id")??"")
+    next.record(name,doc,mid,_limit)?
+    if next.guild.len>0: _guilds.get_or_put(next.guild.as_str(),.{}).channels.set(id,.{})
+    _channels.set(id,next)
+  _: {}
+
+const _READY="{\"user\":{\"id\":\"99\"},\"guilds\":[{\"id\":\"1\",\"unavailable\":true}]}"
+const _GUILD="{\"id\":\"1\",\"owner_id\":\"99\",\"member_count\":1,\"channels\":[{\"id\":\"10\",\"type\":0,\"permission_overwrites\":[]}],\"threads\":[{\"id\":\"11\",\"type\":11,\"parent_id\":\"10\"}],\"roles\":[{\"id\":\"1\",\"permissions\":\"1024\"},{\"id\":\"2\",\"permissions\":\"2048\",\"color\":42}],\"members\":[{\"user\":{\"id\":\"7\",\"username\":\"quokka\"},\"roles\":[\"2\"]}],\"presences\":[{\"user\":{\"id\":\"7\"},\"status\":\"online\"}],\"voice_states\":[{\"user_id\":\"7\",\"channel_id\":\"10\"}]}"
+
+test "ready, guild snapshots, indexes, permissions and unavailable guild lifecycle":
+ c=cache()
+ c.apply("READY",_READY)?
+ assert(wire.field(c.me())=="99"&&c.guild("1")!=none)
+ c.apply("USER_UPDATE","{\"id\":\"99\",\"username\":\"Cocoa\"}")?
+ assert(json.obj_get(c.me(),"username")=="\"Cocoa\"")
+ c.apply("GUILD_CREATE",_GUILD)?
+ assert(json.obj_get(c.guild("1")?,"members")==none)
+ assert(wire.user(c.member("1","7")?)=="7")
+ assert(json.obj_get(c.presence("1","7")?,"status")=="\"online\"")
+ assert(wire.field(c.voice_state("1","7")?,"channel_id")=="10")
+ assert(c.permissions("7","11")?==3072&&c.color("1","7")?==42)
+ for event in ["GUILD_CREATE","GUILD_UPDATE","GUILD_DELETE"]:
+  for invalid in ["{\"id\":\"1\",\"unavailable\":\"true\"}","{\"id\":\"1\",\"unavailable\":null}","{\"id\":\"1\",\"unavailable\":true,\"unavailable\":false}"]:
+   c.apply(event,invalid) !badevent: continue
+   assert(false)
+ assert(c.permissions("7","11")?==3072&&json.obj_get(c.guild("1")?,"unavailable")==none)
+ c.apply("GUILD_UPDATE","{\"id\":\"1\",\"name\":\"new\"}")?
+ assert(c.permissions("7","10")?==3072)
+ c.apply("GUILD_DELETE","{\"id\":\"1\",\"unavailable\":true}")?
+ assert(c.channel("10")!=none&&json.obj_get(c.guild("1")?,"unavailable")=="true")
+ c.apply("GUILD_DELETE","{\"id\":\"1\"}")?
+ assert(c.channel("10")==none&&c.guild("1")==none&&c.member("1","7")==none)
+
+test "member count, chunks, partial presence user, voice join and leave":
+ c=cache()
+ c.apply("GUILD_CREATE",_GUILD)?
+ c.apply("GUILD_MEMBERS_CHUNK","{\"guild_id\":\"1\",\"members\":[{\"user\":{\"id\":\"8\"}}],\"presences\":[{\"user\":{\"id\":\"8\"},\"status\":\"idle\"}]}")?
+ assert(c.member("1","8")!=none&&c.presence("1","8")!=none)
+ c.apply("GUILD_MEMBER_ADD","{\"guild_id\":\"1\",\"user\":{\"id\":\"9\"},\"roles\":[]}")?
+ c.apply("GUILD_MEMBER_UPDATE","{\"guild_id\":\"1\",\"user\":{\"id\":\"9\"},\"nick\":\"new\"}")?
+ assert(wire.number(c.guild("1")?,"member_count")==2&&json.obj_get(c.member("1","9")?,"roles")=="[]")
+ c.apply("PRESENCE_UPDATE","{\"guild_id\":\"1\",\"user\":{\"id\":\"7\",\"avatar\":\"a\"},\"status\":\"idle\"}")?
+ user=json.obj_get(c.member("1","7")?,"user")?
+ assert(json.obj_get(user,"username")=="\"quokka\""&&json.obj_get(user,"avatar")=="\"a\"")
+ c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"7\",\"channel_id\":null}")?
+ assert(c.voice_state("1","7")==none)
+ c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"7\",\"channel_id\":\"23\"}")?
+ assert(c.voice_state("1","7")!=none)
+ c.apply("GUILD_MEMBER_REMOVE","{\"guild_id\":\"1\",\"user\":{\"id\":\"7\"}}")?
+ assert(wire.number(c.guild("1")?,"member_count")==1)
+ assert(c.member("1","7")==none&&c.voice_state("1","7")==none&&c.presence("1","7")==none)
+
+test "role and expression replacements keep guild permissions current":
+ c=cache()
+ c.apply("GUILD_CREATE",_GUILD)?
+ c.apply("GUILD_ROLE_CREATE","{\"guild_id\":\"1\",\"role\":{\"id\":\"3\",\"permissions\":\"0\"}}")?
+ assert(c.role("1","3")!=none)
+ c.apply("GUILD_ROLE_UPDATE","{\"guild_id\":\"1\",\"role\":{\"id\":\"2\",\"permissions\":\"8\"}}")?
+ assert(c.permissions("7","10")?==perms.ALL)
+ c.apply("GUILD_ROLE_DELETE","{\"guild_id\":\"1\",\"role_id\":\"2\"}")?
+ assert(c.role("1","2")==none&&c.permissions("7","10")?==1024)
+ c.apply("GUILD_EMOJIS_UPDATE","{\"guild_id\":\"1\",\"emojis\":[{\"id\":\"50\"}]}")?
+ c.apply("GUILD_STICKERS_UPDATE","{\"guild_id\":\"1\",\"stickers\":[{\"id\":\"51\"}]}")?
+ assert(c.emoji("1","50")!=none&&c.sticker("1","51")!=none)
+ c.apply("GUILD_EMOJIS_UPDATE","{\"guild_id\":\"1\",\"emojis\":[]}")?
+ assert(c.emoji("1","50")==none)
+
+test "scoped thread sync preserves unrelated parents and updates membership":
+ c=cache()
+ c.apply("READY",_READY)?
+ c.apply("GUILD_CREATE",_GUILD)?
+ c.apply("CHANNEL_CREATE","{\"guild_id\":\"1\",\"id\":\"20\",\"type\":0}")?
+ c.apply("CHANNEL_UPDATE","{\"id\":\"20\",\"name\":\"beta\"}")?
+ c.apply("CHANNEL_PINS_UPDATE","{\"channel_id\":\"20\",\"last_pin_timestamp\":\"now\"}")?
+ ch=c.channel("20")?
+ assert(wire.number(ch,"type")==0&&json.obj_get(ch,"last_pin_timestamp")=="\"now\"")
+ c.apply("THREAD_CREATE","{\"id\":\"21\",\"guild_id\":\"1\",\"parent_id\":\"20\",\"type\":11}")?
+ c.apply("THREAD_LIST_SYNC","{\"guild_id\":\"1\",\"channel_ids\":[\"10\"],\"threads\":[{\"id\":\"12\",\"type\":11,\"parent_id\":\"10\"}],\"members\":[{\"id\":\"12\"}]}")?
+ assert(c.channel("11")==none&&c.channel("21")!=none&&c.thread_member("12","99")!=none)
+ c.apply("THREAD_MEMBER_UPDATE","{\"id\":\"12\",\"user_id\":\"99\",\"flags\":2}")?
+ assert(wire.number(c.thread_member("12","99")?,"flags")==2)
+ c.apply("THREAD_MEMBERS_UPDATE","{\"id\":\"12\",\"member_count\":1,\"added_members\":[{\"user_id\":\"7\"}],\"removed_member_ids\":[\"99\"]}")?
+ assert(c.thread_member("12","99")==none&&c.thread_member("12","7")!=none)
+ assert(wire.number(c.channel("12")?,"member_count")==1)
+ c.apply("CHANNEL_DELETE","{\"id\":\"20\"}")?
+ assert(c.channel("21")==none&&c.channel("12")!=none)
+ c.apply("THREAD_DELETE","{\"id\":\"12\"}")?
+ assert(c.channel("12")==none&&c._guilds.get_ref("1")?.populated.is_empty())
+
+test "bounded per-channel messages preserve partial fields and nulls":
+ c=cache(messages_per_channel=2)
+ c.apply("MESSAGE_CREATE","{\"id\":\"9\",\"channel_id\":\"10\",\"content\":\"one\"}")?
+ c.apply("MESSAGE_CREATE","{\"id\":\"8\",\"channel_id\":\"10\",\"author\":{\"id\":\"3\"},\"content\":\"two\"}")?
+ c.apply("MESSAGE_UPDATE","{\"id\":\"8\",\"channel_id\":\"10\",\"content\":null}")?
+ m=c.message("10","8")?
+ assert(json.obj_get(m,"content")=="null"&&json.obj_get(m,"author")!=none)
+ c.apply("MESSAGE_CREATE","{\"id\":\"7\",\"channel_id\":\"10\",\"content\":\"three\"}")?
+ assert(c.message("10","9")==none&&c.message("10","8")!=none)
+ c.apply("MESSAGE_DELETE","{\"id\":\"8\",\"channel_id\":\"10\"}")?
+ assert(c.message("10","8")==none)
+ c.apply("MESSAGE_DELETE_BULK","{\"ids\":[\"7\",\"9\"],\"channel_id\":\"10\"}")?
+ assert(c.message("10","7")==none)
+ off=cache()
+ off.apply("MESSAGE_CREATE","{\"id\":\"1\",\"channel_id\":\"10\"}")?
+ assert(off.message("10","1")==none)
+
+test "unknown events are inert and invalid guild snapshots cannot erase an index":
+ c=cache()
+ c.apply("GUILD_CREATE",_GUILD)?
+ c.apply("FUTURE_EVENT","{}")?
+ _=c.apply("GUILD_CREATE","{\"id\":\"1\",\"channels\":[{\"id\":\"x\"}]}") !badevent:
+  assert(c.channel("10")!=none&&c.guild("1")!=none)
+  return
+ assert(false)
+
+test "local emoji and presence edits preserve siblings and tolerate missing removals":
+ c=cache()
+ c.apply("GUILD_CREATE",_GUILD)?
+ assert(c.remove_presence("1","7")&&!c.remove_presence("1","7")&&!c.remove_presence("2","7"))
+ assert(c.member("1","7")!=none&&c.voice_state("1","7")!=none)
+ c.set_emoji("1","{\"id\":\"50\",\"name\":\"first\",\"animated\":true}")?
+ c.set_emoji("1","{\"id\":\"51\",\"name\":\"second\"}")?
+ c.set_emoji("1","{\"id\":\"50\",\"name\":\"renamed\"}")?
+ assert(json.obj_get(c.emoji("1","50")?,"animated")=="true")
+ assert(json.obj_get(c.emoji("1","50")?,"name")=="\"renamed\"")
+ assert(c.remove_emoji("1","51")?&&!c.remove_emoji("1","51")?&&c.emoji("1","50")!=none)
+ c.apply("GUILD_EMOJIS_UPDATE","{\"guild_id\":\"1\",\"emojis\":[]}")?
+ assert(c.emoji("1","50")==none)
+ c.set_emoji("1","{\"id\":null}") !badevent: return
+ assert(false)
+
+test "member counts ignore duplicate joins and survive field rewrites across digit boundaries":
+ c=cache()
+ c.apply("GUILD_CREATE","{\"id\":\"1\",\"member_count\":9,\"roles\":[]}")?
+ add="{\"guild_id\":\"1\",\"user\":{\"id\":\"7\",\"username\":\"Cocoa\"},\"roles\":[]}"
+ c.apply("GUILD_MEMBER_ADD",add)?
+ c.apply("GUILD_MEMBER_ADD",add)?
+ assert(wire.number(c.guild("1")?,"member_count")==10)
+ c.apply("GUILD_UPDATE","{\"id\":\"1\",\"name\":\"chat\"}")?
+ c.apply("GUILD_MEMBER_REMOVE",add)?
+ assert(wire.number(c.guild("1")?,"member_count")==9)
+ assert(json.obj_get(c.guild("1")?,"name")=="\"chat\"")
+ c.apply("GUILD_MEMBER_REMOVE","{\"guild_id\":\"1\",\"user\":{\"id\":\"8\"}}")?
+ assert(wire.number(c.guild("1")?,"member_count")==8)
+
+test "bad member chunks leave previously cached records unchanged":
+ c=cache()
+ c.apply("GUILD_CREATE",_GUILD)?
+ for invalid in ["{\"guild_id\":\"1\",\"members\":[{\"user\":{\"id\":\"8\"}},{}]}","{\"guild_id\":\"1\",\"members\":[{\"user\":{\"id\":\"8\"}}],\"presences\":[{}]}"]:
+  c.apply("GUILD_MEMBERS_CHUNK",invalid) !badevent: continue
+  assert(false)
+ assert(c.member("1","7")!=none&&c.member("1","8")==none)
+
+test "patches retain nested identity, roles, voice flags and the current user":
+ c=cache()
+ c.apply("READY",_READY)?
+ c.apply("USER_UPDATE","{\"id\":\"99\",\"username\":\"Cocoa\"}")?
+ c.apply("USER_UPDATE","{\"id\":\"99\",\"avatar\":null}")?
+ assert(json.obj_get(c.me(),"username")=="\"Cocoa\"")
+ c.apply("GUILD_CREATE",_GUILD)?
+ c.apply("GUILD_MEMBER_UPDATE","{\"guild_id\":\"1\",\"user\":{\"id\":\"7\",\"avatar\":\"a\"},\"nick\":\"nick\"}")?
+ c.apply("GUILD_MEMBERS_CHUNK","{\"guild_id\":\"1\",\"members\":[{\"user\":{\"id\":\"7\"},\"nick\":null}]}")?
+ m=c.member("1","7")?
+ user=json.obj_get(m,"user")?
+ assert(json.obj_get(user,"username")=="\"quokka\""&&json.obj_get(user,"avatar")=="\"a\"")
+ assert(json.obj_get(m,"nick")=="null"&&json.obj_get(m,"roles")=="[\"2\"]")
+ c.apply("GUILD_ROLE_UPDATE","{\"guild_id\":\"1\",\"role\":{\"id\":\"2\",\"color\":7}}")?
+ assert(c.color("1","7")?==7&&c.permissions("7","11")?==3072)
+ c.apply("PRESENCE_UPDATE","{\"guild_id\":\"1\",\"user\":{\"id\":\"8\",\"username\":\"New\"},\"status\":\"online\"}")?
+ c.apply("PRESENCE_UPDATE","{\"guild_id\":\"1\",\"user\":{\"id\":\"8\"},\"status\":\"idle\"}")?
+ assert(json.obj_get(json.obj_get(c.presence("1","8")?,"user")?,"username")=="\"New\"")
+ assert(wire.user(c.member("1","8")?)=="8")
+ c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"7\",\"channel_id\":\"10\",\"mute\":true}")?
+ c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"7\",\"channel_id\":\"20\"}")?
+ assert(json.obj_get(c.voice_state("1","7")?,"mute")=="true")
+
+test "guild indexes isolate shards, retain messages across refresh and release deleted channels":
+ c=cache(4)
+ c.apply("READY",_READY)?
+ source=str.buf_from(_GUILD)
+ c.apply("GUILD_CREATE",source)?
+ source.clear()
+ source.push("{\"id\":\"2\",\"channels\":[{\"id\":\"20\",\"type\":0}]}")
+ c.apply("GUILD_CREATE",source)?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"10\",\"id\":\"99\"}")?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"11\",\"id\":\"100\"}")?
+ c.apply("GUILD_CREATE","{\"id\":\"1\",\"unavailable\":true}")?
+ assert(c.member("1","7")!=none&&c.channel("11")!=none)
+ c.apply("GUILD_CREATE","{\"id\":\"1\",\"channels\":[{\"id\":\"10\",\"name\":\"new\"}]}")?
+ assert(c.member("1","7")==none&&c.channel("11")==none&&c.message("11","100")==none)
+ assert(c.message("10","99")!=none&&json.obj_get(c.channel("10")?,"name")=="\"new\"")
+ c.apply("GUILD_DELETE","{\"id\":\"1\"}")?
+ assert(c.channel("10")==none&&c.message("10","99")==none&&c.channel("20")!=none)
+ c.apply("READY",_READY)?
+ assert(c.channel("20")==none&&c.guild("2")==none)
+
+test "message edits and arbitrary deletes never reorder the bounded window":
+ c=cache(3)
+ for id in ["9","7","5"]:
+  msg=f"{{\"channel_id\":\"1\",\"id\":\"{id}\"}}"
+  c.apply("MESSAGE_CREATE",msg)?
+ c.apply("MESSAGE_UPDATE","{\"channel_id\":\"1\",\"id\":\"9\",\"content\":\"first\"}")?
+ c.apply("MESSAGE_UPDATE","{\"channel_id\":\"1\",\"id\":\"6\",\"content\":\"unknown\"}")?
+ assert(c.message("1","6")==none&&c.message("1","9")!=none)
+ c.apply("MESSAGE_DELETE","{\"channel_id\":\"1\",\"id\":\"7\"}")?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"1\",\"id\":\"3\"}")?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"1\",\"id\":\"1\"}")?
+ assert(c.message("1","9")==none&&c.message("1","5")!=none)
+ c.apply("MESSAGE_DELETE_BULK","{\"channel_id\":\"1\",\"ids\":[\"1\",\"5\",\"1\"]}")?
+ assert(c.message("1","1")==none&&c.message("1","5")==none&&c.message("1","3")!=none)
+ c.apply("MESSAGE_DELETE","{\"channel_id\":\"1\",\"id\":\"3\"}")?
+ assert(c._channels.is_empty())
+
+test "message indexes keep full-width IDs through growth, wrap and churn":
+ c=cache(32)
+ for i..128:
+  id=0xffff_ffff_ffff_ffff-i
+  msg=f"{{\"channel_id\":\"1\",\"id\":\"{id}\",\"guild_id\":\"2\"}}"
+  c.apply("MESSAGE_CREATE",msg)?
+  assert(c.message("1",f"{id}")==msg.as_str())
+  if i>=32: assert(c.message("1",f"{id+32}")==none)
+ assert(c.guild("2")==none&&c.channel("1")==none)
+ c.apply("GUILD_DELETE","{\"id\":\"2\"}")?
+ assert(c._channels.is_empty())
+
+test "last message IDs and forum posts advance even with message retention disabled":
+ c=cache()
+ c.apply("GUILD_CREATE","{\"id\":\"1\",\"channels\":[{\"id\":\"10\",\"type\":0},{\"id\":\"20\",\"type\":15}]}")?
+ for id in ["9","10","18446744073709551615","1"]:
+  msg=f"{{\"channel_id\":\"10\",\"id\":\"{id}\"}}"
+  c.apply("MESSAGE_CREATE",msg)?
+  assert(wire.field(c.channel("10")?,"last_message_id")==id&&c.message("10",id)==none)
+ c.apply("CHANNEL_UPDATE","{\"id\":\"10\",\"name\":\"renamed\"}")?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"10\",\"id\":\"50\"}")?
+ assert(wire.field(c.channel("10")?,"last_message_id")=="50"&&json.obj_get(c.channel("10")?,"name")=="\"renamed\"")
+ c.apply("THREAD_CREATE","{\"id\":\"21\",\"type\":11,\"parent_id\":\"20\",\"guild_id\":\"1\",\"newly_created\":true}")?
+ assert(wire.field(c.channel("20")?,"last_message_id")=="21")
+ c.apply("THREAD_CREATE","{\"id\":\"22\",\"type\":12,\"parent_id\":\"20\",\"guild_id\":\"1\"}")?
+ assert(wire.field(c.channel("20")?,"last_message_id")=="21")
+ for kind in [10,11,12]: assert(is_thread(f"{{\"type\":{kind}}}"))
+ assert(!is_thread(c.channel("20")?))
+
+test "partial thread members, scoped sync, archived threads and another guild":
+ c=cache(2)
+ c.apply("READY",_READY)?
+ c.apply("GUILD_CREATE","{\"id\":\"1\",\"channels\":[{\"id\":\"10\"}],\"threads\":[{\"id\":\"11\",\"type\":11,\"parent_id\":\"10\",\"member\":{\"flags\":1,\"join_timestamp\":\"now\"}}]}")?
+ c.apply("GUILD_CREATE","{\"id\":\"2\",\"threads\":[{\"id\":\"21\",\"type\":10,\"parent_id\":\"20\"}]}")?
+ assert(wire.number(c.thread_member("11","99")?,"flags")==1)
+ c.apply("THREAD_MEMBER_UPDATE","{\"id\":\"11\",\"flags\":7}")?
+ assert(json.obj_get(json.obj_get(c.channel("11")?,"member")?,"join_timestamp")=="\"now\"")
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"11\",\"id\":\"44\"}")?
+ c.apply("THREAD_MEMBERS_UPDATE","{\"id\":\"11\",\"guild_id\":\"1\",\"added_members\":[{\"user_id\":\"8\",\"member\":{\"user\":{\"id\":\"8\"},\"roles\":[]},\"presence\":{\"user\":{\"id\":\"8\"},\"status\":\"online\"}}]}")?
+ assert(c.member("1","8")!=none&&c.presence("1","8")!=none)
+ c.apply("THREAD_LIST_SYNC","{\"guild_id\":\"1\",\"channel_ids\":[\"10\"],\"threads\":[{\"id\":\"11\",\"type\":11,\"parent_id\":\"10\"}],\"members\":[]}")?
+ assert(c.thread_member("11","99")==none&&c.thread_member("11","8")!=none)
+ assert(c.message("11","44")!=none)
+ c.apply("GUILD_MEMBER_REMOVE","{\"guild_id\":\"1\",\"user\":{\"id\":\"8\"}}")?
+ assert(c.thread_member("11","8")==none&&c._guilds.get_ref("1")?.populated.is_empty())
+ c.apply("THREAD_LIST_SYNC","{\"guild_id\":\"1\",\"channel_ids\":[],\"threads\":[]}")?
+ assert(c.channel("11")!=none)
+ c.apply("THREAD_LIST_SYNC","{\"guild_id\":\"1\",\"threads\":[]}")?
+ assert(c.channel("11")==none&&c.message("11","44")==none&&c.channel("21")!=none)
+ c.apply("THREAD_UPDATE","{\"id\":\"21\",\"thread_metadata\":{\"archived\":true}}")?
+ assert(c.channel("21")==none)
+
+test "malformed and cross-guild inputs cannot evict current thread state":
+ c=cache()
+ c.apply("READY",_READY)?
+ c.apply("GUILD_CREATE",_GUILD)?
+ for invalid in ["{\"guild_id\":\"1\",\"threads\":false}","{\"guild_id\":\"1\",\"threads\":[{}]}","{\"guild_id\":\"1\",\"threads\":[],\"members\":[{}]}","{\"guild_id\":\"2\",\"threads\":[{\"id\":\"11\",\"type\":11,\"parent_id\":\"20\"}]}","{\"guild_id\":\"1\",\"channel_ids\":[\"20\"],\"threads\":[{\"id\":\"11\",\"type\":11,\"parent_id\":\"10\"}]}"]:
+  c.apply("THREAD_LIST_SYNC",invalid) !badevent: continue
+  assert(false)
+ assert(c.channel("11")!=none&&c.permissions("7","11")?==3072)
+ c.apply("GUILD_CREATE","{\"id\":\"2\",\"channels\":[{\"id\":\"20\",\"type\":15}]}")?
+ for pair in [
+  ("CHANNEL_DELETE","{\"id\":\"10\",\"guild_id\":\"2\"}"),
+  ("THREAD_DELETE","{\"id\":\"11\",\"guild_id\":\"2\"}"),
+  ("THREAD_CREATE","{\"id\":\"12\",\"guild_id\":\"1\",\"type\":11,\"parent_id\":\"20\",\"newly_created\":true}"),
+  ("THREAD_MEMBER_UPDATE","{\"id\":\"11\",\"guild_id\":\"2\",\"flags\":7}"),
+  ("THREAD_MEMBERS_UPDATE","{\"id\":\"11\",\"added_members\":[{\"user_id\":\"8\"}],\"removed_member_ids\":[0]}"),
+  ("THREAD_MEMBERS_UPDATE","{\"id\":\"11\",\"member_count\":42,\"added_members\":[{\"user_id\":\"8\"},{\"user_id\":\"7\",\"member\":{\"user\":{\"id\":\"0\"}}}]}")
+ ]:
+  event,doc=pair
+  c.apply(event,doc) !badevent: continue
+  assert(false)
+ assert(c.channel("10")!=none&&c.channel("11")!=none&&c.channel("12")==none)
+ assert(json.obj_get(c.channel("20")?,"last_message_id")==none)
+ assert(c.thread_member("11","8")==none&&json.obj_get(c.channel("11")?,"member_count")==none)
+ assert(wire.user(c.member("1","7")?)=="7")
+
+test "private channels are independent of guilds and message-only entries cannot grant permissions":
+ c=cache(1)
+ c.apply("READY","{\"user\":{\"id\":\"99\"},\"private_channels\":[{\"id\":\"55\",\"type\":1}]}")?
+ c.apply("GUILD_CREATE",_GUILD)?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"55\",\"id\":\"44\"}")?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"66\",\"guild_id\":\"1\",\"id\":\"45\"}")?
+ assert(c.channel("55")!=none&&c.channel("66")==none)
+ missing_channel=false
+ _=c.permissions("7","66") catch {missing: missing_channel=true}?
+ assert(missing_channel)
+ c.apply("GUILD_DELETE","{\"id\":\"1\"}")?
+ assert(c.message("55","44")!=none&&c.message("66","45")==none)
+ c.apply("CHANNEL_DELETE","{\"id\":\"55\"}")?
+ assert(c.message("55","44")==none)
+
+test "thread create records current membership and channel activity updates retain permission data":
+ c=cache()
+ c.apply("READY",_READY)?
+ c.apply("GUILD_CREATE",_GUILD)?
+ c.apply("THREAD_CREATE","{\"id\":\"12\",\"type\":12,\"guild_id\":\"1\",\"parent_id\":\"10\",\"member\":{\"flags\":1},\"thread_metadata\":{\"locked\":true}}")?
+ c.apply("THREAD_UPDATE","{\"id\":\"12\",\"thread_metadata\":{\"archived\":false}}")?
+ assert(wire.number(c.thread_member("12","99")?,"flags")==1)
+ assert(json.obj_get(json.obj_get(c.channel("12")?,"thread_metadata")?,"locked")=="true")
+ c.apply("VOICE_CHANNEL_STATUS_UPDATE","{\"id\":\"10\",\"guild_id\":\"1\",\"status\":\"active\"}")?
+ c.apply("VOICE_CHANNEL_START_TIME_UPDATE","{\"id\":\"10\",\"guild_id\":\"1\",\"voice_start_time\":40}")?
+ assert(wire.number(c.channel("10")?,"voice_start_time")==40&&c.permissions("7","12")?==3072)
+ c.apply("CHANNEL_DELETE","{\"id\":\"10\",\"guild_id\":\"1\"}")?
+ assert(c.channel("11")==none&&c.channel("12")==none&&c._guilds.get_ref("1")?.populated.is_empty())
+ c.apply("THREAD_CREATE","{\"id\":\"13\",\"type\":11,\"guild_id\":\"1\",\"parent_id\":\"10\"}")?
+ c.apply("CHANNEL_DELETE","{\"id\":\"10\",\"guild_id\":\"1\"}")?
+ assert(c.channel("13")==none)

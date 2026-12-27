@@ -1,0 +1,171 @@
+/// Native state replay. Each timed section excludes fixture construction and network I/O.
+import src/state
+import std/json
+import std/os
+import std/str
+import std/vec
+
+const _BASE=100000000000000000
+const _GUILD="100000000000000000"
+const _CHANNEL="200000000000000000"
+
+_report(label str,elapsed,n,window uint) uses alloc io:
+ elapsed max=1
+ report=json.object()
+ report.add_str("scenario",label)
+ report.add_u64("events",n)
+ report.add_u64("window",window)
+ report.add_u64("ns",elapsed)
+ report.add_u64("events_per_second",n*1000000000/elapsed)
+ puts(report.finish())
+
+_guilds(n uint)!badevent uses alloc io:
+ entries=json.array()
+ data=vec.with_cap<Buf>(n)
+ for i..n:
+  id=f"{_BASE+i}"
+  item=json.object()
+  item.add_str("id",id)
+  item.add_bool("unavailable",true)
+  entries.add_raw(item.finish())
+  guild=json.object()
+  guild.add_str("id",id)
+  guild.add_str("name","qqcord test guild")
+  channels=json.array()
+  for j..8:
+   ch=json.object()
+   cid=f"{2*_BASE+i*8+j}"
+   ch.add_str("id",cid)
+   ch.add_str("name","general")
+   ch.add_u64("type",0)
+   channels.add_raw(ch.finish())
+  guild.add_raw("channels",channels.finish())
+  data.push(guild.into_buf())
+ ready=json.object()
+ ready.add_raw("user","{\"id\":\"1\"}")
+ ready.add_raw("guilds",entries.finish())
+ c=state.cache()
+ start=os.now_ns()
+ c.apply("READY",ready.finish())?
+ for i..n: c.apply("GUILD_CREATE",data[i].as_str())?
+ _report("guild_create",os.now_ns()-start,n,0)
+ last=f"{2*_BASE+n*8-1}"
+ assert(c.channel(_CHANNEL)!=none&&c.channel(last)!=none)
+ start=os.now_ns()
+ for i..n: c.apply("GUILD_DELETE",data[i].as_str())?
+ _report("guild_delete",os.now_ns()-start,n,0)
+ assert(c.channel(_CHANNEL)==none&&c.channel(last)==none)
+
+_message(i uint,channel str) Buf uses alloc:
+ msg=json.object()
+ id=f"{3*_BASE+i}"
+ msg.add_str("id",id)
+ msg.add_str("channel_id",channel)
+ msg.add_str("guild_id",_GUILD)
+ msg.add_str("content","Hello from qqcord. This text is representative of a short message in an active channel.")
+ msg.add_raw("author","{\"id\":\"400000000000000000\",\"username\":\"Cocoa\",\"bot\":false,\"global_name\":\"Cocoa the quokka\"}")
+ msg.add_str("timestamp","2026-01-01T00:00:00.000000+00:00")
+ msg.add_raw("mentions","[]")
+ msg.add_raw("attachments","[]")
+ msg.add_raw("embeds","[]")
+ msg.add_u64("type",0)
+ msg.into_buf()
+
+_chat(n,window uint)!badevent uses alloc io:
+ // More distinct IDs than slots, so each pass evicts the previous messages.
+ data=vec.with_cap<Buf>(8192)
+ for i..8192: data.push(_message(i,_CHANNEL))
+ c=state.cache(window)
+ start=os.now_ns()
+ for i..n: c.apply("MESSAGE_CREATE",data[i%8192].as_str())?
+ _report("hot_channel",os.now_ns()-start,n,window)
+ last=f"{3*_BASE+(n-1)%8192}"
+ assert(c.message(_CHANNEL,last)==data[(n-1)%8192].as_str())
+ if n>window:
+  older=f"{3*_BASE+(n-window-1)%8192}"
+  assert(c.message(_CHANNEL,older)==none)
+
+// Keep one chunk alive at a time. Lookups use the public decimal-string API.
+_members(n uint)!badevent uses alloc io:
+ c=state.cache()
+ create=f"{{\"id\":\"{_GUILD}\",\"member_count\":{n}}}"
+ c.apply("GUILD_CREATE",create)?
+ elapsed=0
+ for batch..n/1000:
+  rows=json.array(180000)
+  for i..1000:
+   id=4*_BASE+batch*1000+i
+   rows.add_raw(f"{{\"user\":{{\"id\":\"{id}\",\"username\":\"Cocoa\",\"avatar\":null}},\"nick\":\"Tester\",\"joined_at\":\"2026-01-01T00:00:00+00:00\",\"roles\":[\"{_BASE+1}\"],\"flags\":0}}")
+  chunk=json.object(rows.finish().len+128)
+  chunk.add_str("guild_id",_GUILD)
+  chunk.add_u64("chunk_index",batch)
+  chunk.add_u64("chunk_count",n/1000)
+  chunk.add_raw("members",rows.finish())
+  payload=chunk.finish()
+  start=os.now_ns()
+  c.apply("GUILD_MEMBERS_CHUNK",payload)?
+  elapsed+=os.now_ns()-start
+ _report("member_ingest",elapsed,n,0)
+ key=str.buf_new()
+ start=os.now_ns()
+ for i..n:
+  key.clear()
+  key.push_u64(4*_BASE+i)
+  assert(c.member(_GUILD,key)!=none)
+ _report("member_lookup",os.now_ns()-start,n,0)
+ delete=f"{{\"id\":\"{_GUILD}\"}}"
+ c.apply("GUILD_DELETE",delete)?
+ assert(c.member(_GUILD,key)==none)
+
+struct _Event: name str,body Buf
+
+_mix(n uint)!badevent uses alloc io:
+ c=state.cache(64)
+ c.apply("GUILD_CREATE","{\"id\":\"100000000000000000\"}")?
+ data=vec.with_cap<_Event>(8192)
+ for i..1024:
+  channel=f"{2*_BASE+i%64}"
+  id=f"{3*_BASE+i}"
+  uid=f"{4*_BASE+i}"
+  msg=_message(i,channel)
+  patch=f"{{\"id\":\"{id}\",\"channel_id\":\"{channel}\",\"guild_id\":\"{_GUILD}\",\"content\":\"Edited.\"}}"
+  user=f"{{\"id\":\"{uid}\",\"username\":\"Cocoa\"}}"
+  member=f"{{\"guild_id\":\"{_GUILD}\",\"user\":{user},\"nick\":\"Cocoa\",\"roles\":[]}}"
+  status=f"{{\"guild_id\":\"{_GUILD}\",\"user\":{{\"id\":\"{uid}\"}},\"status\":\"online\",\"activities\":[],\"client_status\":{{}}}}"
+  voice=f"{{\"guild_id\":\"{_GUILD}\",\"channel_id\":\"{channel}\",\"user_id\":\"{uid}\",\"mute\":false}}"
+  leave=f"{{\"guild_id\":\"{_GUILD}\",\"channel_id\":null,\"user_id\":\"{uid}\"}}"
+  deleted=f"{{\"id\":\"{id}\",\"channel_id\":\"{channel}\",\"guild_id\":\"{_GUILD}\"}}"
+  remove=f"{{\"guild_id\":\"{_GUILD}\",\"user\":{user}}}"
+  data.push(.{"GUILD_MEMBER_ADD",member})
+  data.push(.{"PRESENCE_UPDATE",status})
+  data.push(.{"VOICE_STATE_UPDATE",voice})
+  data.push(.{"MESSAGE_CREATE",msg})
+  data.push(.{"MESSAGE_UPDATE",patch})
+  data.push(.{"MESSAGE_DELETE",deleted})
+  data.push(.{"VOICE_STATE_UPDATE",leave})
+  data.push(.{"GUILD_MEMBER_REMOVE",remove})
+ start=os.now_ns()
+ for i..n:
+  e=&data[i%data.len]
+  c.apply(e.name,e.body.as_str())?
+ _report("member_message_voice",os.now_ns()-start,n,64)
+ user="400000000000000000"
+ assert(c.member(_GUILD,user)==none&&c.presence(_GUILD,user)==none)
+ assert(c.voice_state(_GUILD,user)==none&&c.message(_CHANNEL,"300000000000000000")==none)
+
+main()!badevent|usage uses alloc io:
+ mode=os.arg_at(1)??"mix"
+ fallback=if mode=="guilds": "2048" else: "1000000"
+ n=str.parse_u64_strict(os.arg_at(2)??fallback) !_: fail usage
+ if mode=="guilds": 1<=n<=32768 else usage
+ elif mode=="members": 1000<=n<=1000000&&n%1000==0 else usage
+ else: 8<=n<=100000000&&n%8==0 else usage
+ match mode:
+  "mix": _mix(n)?
+  "members": _members(n)?
+  "guilds": _guilds(n)?
+  "hot":
+   window=str.parse_u64_strict(os.arg_at(3)??"64") !_: fail usage
+   0<window<8192 else usage
+   _chat(n,window)?
+  _: fail usage

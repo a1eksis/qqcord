@@ -1,0 +1,173 @@
+/// Optional ordered listeners for Gateway dispatches.
+import gateway
+import snowflake
+import _wire as wire
+import std/json
+import std/map
+import std/owned_map
+import std/par
+import std/vec
+
+struct _Listener<C>:
+ id uint
+ once bool
+ handle fn(const *C,const *gateway.Event) bool
+
+struct Dispatcher<C>:
+ _groups owned_map.OwnedStrMap<Vec<_Listener<C>>>
+ _next uint
+
+/// Use one dispatcher per shard. Pass the application context to dispatch.
+dispatcher<C>() Dispatcher<C>: .{_groups=owned_map.new<Vec<_Listener<C>>>()}
+
+/// Listen for an exact Gateway event name or "*". Returns a local cancellation ID.
+Dispatcher<C>.on(name str,handle fn(const *C,const *gateway.Event) bool,once bool=false) uint uses alloc:
+ _next++
+ listeners=_groups.get_or_put(name,.{})
+ listeners.push(.{id=_next =once handle})
+ _next
+
+/// Cancel one registration. Unknown and already consumed IDs return false.
+Dispatcher<C>.cancel(id uint) bool uses alloc:
+ for i.._groups.len():
+  group=_groups.val_mut_at(i)
+  count=group.len
+  group.retain(|entry|entry.id!=id)
+  if group.len==count: continue
+  if group.is_empty(): _groups.retain(|_,g|!g.is_empty())
+  return true
+ false
+
+Dispatcher<C>._consume(name str,last uint) uses alloc:
+ group=_groups.get_mut(name) else return
+ group.retain(|entry|!entry.once||entry.id>last)
+ if group.is_empty(): _=_groups.remove(name)
+
+/// Invoke listeners in registration order. False stops here and propagates to the caller.
+Dispatcher<C>.dispatch(ctx const *C,event const *gateway.Event) bool uses alloc:
+ name=event.name()
+ empty Vec<_Listener<C>>
+ named=_groups.get_ref(name) ??&empty
+ wild=_groups.get_ref("*") ??&empty
+ i,j,last_once=(0,0,0)
+ keep=true
+ while i<named.len||j<wild.len:
+  exact=j==wild.len||i<named.len&&named.ref(i).id<wild.ref(j).id
+  entry=if exact: named.ref(i) else: wild.ref(j)
+  if exact: i++ else: j++
+  if entry.once: last_once=entry.id
+  if !entry.handle(ctx,event):
+   keep=false
+   break
+ // An early stop keeps every unreached one-shot eligible for the next event.
+ if last_once>0:
+  _consume(name,last_once)
+  _consume("*",last_once)
+ keep
+
+/// A thread and the current user's membership, both borrowing the input JSON.
+struct Thread: id,raw str,member ?str
+
+/// Select a parent channel from List Active Guild Threads or THREAD_LIST_SYNC.
+active_threads(raw,channel_id str) Vec<Thread>!badid|badthreads uses alloc:
+ snowflake.valid(channel_id) else badid
+ threads,members=json.obj_get_pair(raw,"threads","members") else badthreads
+ index=map.str_new()
+ out=vec.new<Thread>()
+ it=json.arr_iter(threads)
+ while thread=it.next():
+  key,parent=json.obj_get_pair(thread,"id","parent_id") else badthreads
+  id=wire.id(key) else badthreads
+  channel=wire.id(parent) else badthreads
+  if channel!=channel_id: continue
+  !index.has(id) else badthreads
+  index.set(id,out.len)
+  out.push(.{=id raw=thread})
+ it.ok() else badthreads
+ joined=json.arr_iter(members)
+ while member=joined.next():
+  id=wire.field(member) else badthreads
+  if n=index.get(id):
+   row=out.at_mut(n) else badthreads
+   row.member==none else badthreads
+   row.member=member
+ joined.ok() else badthreads
+ out
+
+_record(ctx const *par.SharedLock<Buf>,event const *gateway.Event) bool uses alloc sync:
+ guard=ctx.lock()
+ guard.as_mut().push(event.name())
+ true
+
+_count(ctx const *par.SharedLock<Buf>,event const *gateway.Event) bool uses alloc sync:
+ guard=ctx.lock()
+ guard.as_mut().push_u64(event.sequence())
+ true
+
+_stop(ctx const *par.SharedLock<Buf>,event const *gateway.Event) bool uses alloc sync:
+ guard=ctx.lock()
+ guard.as_mut().push(event.data())
+ false
+
+test "dispatch merges exact and wildcard listeners in registration order":
+ bus=dispatcher<par.SharedLock<Buf>>()
+ log=par.shared_lock(Buf{})
+ event=gateway.parse("{\"op\":0,\"t\":\"READY\",\"s\":3,\"d\":{}}")?
+ other=gateway.parse("{\"op\":0,\"t\":\"FUTURE_EVENT\",\"s\":4,\"d\":{}}")?
+ assert(bus.dispatch(&log,&event))
+ a=bus.on("*",_count)
+ b=bus.on("READY",_record,once=true)
+ c=bus.on("*",_count,once=true)
+ d=bus.on("READY",_record)
+ assert(bus.dispatch(&log,&event)&&log.with<bool>(|b|b.as_str()=="3READY3READY"))
+ assert(!bus.cancel(b)&&!bus.cancel(c))
+ assert(bus.dispatch(&log,&other)&&log.with<bool>(|b|b.as_str()=="3READY3READY4"))
+ assert(bus.cancel(a)&&!bus.cancel(a))
+ assert(bus.dispatch(&log,&event)&&log.with<bool>(|b|b.as_str()=="3READY3READY4READY"))
+ assert(bus.cancel(d)&&!bus.cancel(0))
+ assert(bus._groups.is_empty())
+
+test "a stop consumes only one-shots reached before returning":
+ bus=dispatcher<par.SharedLock<Buf>>()
+ log=par.shared_lock(Buf{})
+ event=gateway.parse("{\"op\":0,\"t\":\"READY\",\"s\":3,\"d\":{}}")?
+ _=bus.on("READY",_stop,once=true)
+ _=bus.on("*",_count,once=true)
+ _=bus.on("READY",_record,once=true)
+ assert(!bus.dispatch(&log,&event)&&log.with<bool>(|b|b.as_str()=="{}"))
+ assert(bus.dispatch(&log,&event)&&log.with<bool>(|b|b.as_str()=="{}3READY"))
+ assert(bus.dispatch(&log,&event)&&log.with<bool>(|b|b.as_str()=="{}3READY"))
+ assert(bus._groups.is_empty())
+
+test "duplicate functions can be canceled independently and names are copied":
+ bus=dispatcher<par.SharedLock<Buf>>()
+ log=par.shared_lock(Buf{})
+ event=gateway.parse("{\"op\":0,\"t\":\"INTERACTION_CREATE\",\"s\":5,\"d\":{}}")?
+ key=Buf{}
+ key.push(event.name())
+ first=bus.on(key,_record)
+ second=bus.on(key,_record)
+ key.clear()
+ assert(bus.cancel(first)&&!bus.cancel(first))
+ assert(bus.dispatch(&log,&event)&&log.with<bool>(|b|b.as_str()=="INTERACTION_CREATE"))
+ assert(bus.cancel(second))
+ next=bus.on("INTERACTION_CREATE",_record)
+ assert(!bus.cancel(second)&&bus.cancel(next))
+
+test "threads keep response order and join the current user's membership by thread ID":
+ raw="{\"threads\":[{\"id\":\"7\",\"parent_id\":\"1\"},{\"id\":\"6\",\"parent_id\":\"2\"},{\"id\":\"5\",\"parent_id\":\"1\"},{\"id\":\"4\",\"parent_id\":\"1\"}],\"members\":[{\"id\":\"4\"},{\"id\":\"6\"},{\"id\":\"7\"}]}"
+ rows=active_threads(raw,"1")?
+ assert(rows.len==3)
+ assert(rows[0].id=="7"&&rows[0].member=="{\"id\":\"7\"}")
+ assert(rows[1].raw=="{\"id\":\"5\",\"parent_id\":\"1\"}"&&rows[1].member==none)
+ assert(rows[2].id=="4"&&rows[2].member=="{\"id\":\"4\"}")
+ unrelated=active_threads(raw,"3")?
+ assert(unrelated.is_empty())
+
+test "malformed and ambiguous thread data fails without a partial result":
+ for raw in ["{}","[]","{\"threads\":[],\"members\":null}","{\"threads\":[{}],\"members\":[]}","{\"threads\":[],\"members\":[{\"id\":1}]}","{\"threads\":[{\"id\":\"3\",\"parent_id\":\"1\"},{\"id\":\"3\",\"parent_id\":\"1\"}],\"members\":[]}","{\"threads\":[{\"id\":\"3\",\"parent_id\":\"1\"}],\"members\":[{\"id\":\"3\"},{\"id\":\"3\"}]}"]:
+  rejected=false
+  _=active_threads(raw,"1") !badthreads: rejected=true
+  assert(rejected)
+ _=active_threads("{}","0") !badid: return
+ assert(false)

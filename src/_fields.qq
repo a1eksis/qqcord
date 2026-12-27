@@ -1,0 +1,180 @@
+import std/json
+import std/owned_set
+import std/str
+import std/unicode
+import _wire as wire
+import _command_chars as chars
+import locale
+
+// Discord limits text in characters. QQ strings count bytes.
+pkg length(text str,hi uint,identifier bool=false) ?uint:
+ i=0
+ n=0
+ while i<text.len:
+  if n==hi: return none
+  cp=unicode.next(text,&i) !_: return none
+  if identifier&&!chars.allowed(cp?): return none
+  n++
+ n
+
+pkg fits(text str,lo,hi uint) bool:
+ n=length(text,hi) else return false
+ n>=lo
+
+// Object iterators return the key without its quotes. Most keys need no decoding.
+pkg name(raw str,key *Buf) ?str uses alloc:
+ if str.index_of_byte(raw,'\\')==none: return raw
+ key.clear()
+ json.unescape_str(raw,key) !_: return none
+ key.as_str()
+
+// T lists the raw JSON fields to borrow in one pass. QQ reserves "type", so use "kind".
+// A missing field is empty. Reject duplicate requested keys, including escaped spellings.
+pkg read<T>(raw str) ?T uses alloc:
+ out T
+ it=json.obj_iter(raw)
+ escaped Buf
+ while pair=it.next():
+  attr,value=pair
+  key=name(attr,&escaped)?
+  for f in T.fields:
+   if key==(if f.name=="kind": "type" else: f.name):
+    if f.get(out)!="": return none
+    f.get(out)=value
+    break
+ if it.ok(): out else: none
+
+// Skip allocating names for unmatched options and components.
+pkg decode(value str,want ?str=none) ?Buf uses alloc:
+ if value.len<2||value[0]!='"'||value[value.len-1]!='"': return none
+ if key=want:
+  text=value[1..value.len-1]
+  if !str.contains(text,"\\"):
+   if text==key: return str.buf_from(text)
+   return none
+ p=json.parser(value)
+ out=str.buf_with_cap(value.len-2)
+ if !p.parse_str(&out)||p.peek()!=none: return none
+ if key=want: if out!=key: return none
+ out
+
+pkg kind(raw str,key str="type") uint:
+ value=json.obj_get(raw,key) else return 0
+ str.parse_u64_strict(value) !_: 0
+
+pkg objects(raw str,lo,hi uint) bool:
+ it=json.arr_iter(raw)
+ count=0
+ while entry=it.next():
+  if count==hi||entry?[0]!='{': return false
+  count++
+ it.ok()&&count>=lo
+
+test "field lengths count Unicode and reject malformed UTF-8":
+ assert(fits("é🌰",2,2))
+ assert(!fits("a",2,2)&&!fits("abc",1,2)&&!fits("\x80",0,10))
+ assert(kind("{\"type\":7}")==7&&kind("{}")==0&&kind("{\"type\":\"1\"}")==0)
+ assert(objects("[ {} ]",1,1)&&!objects("[{},{}]",1,1))
+ assert(!objects("[1]",0,1)&&!objects("[{}] x",0,1)&&!objects("[]",1,2))
+
+pkg text(raw,key str,lo,hi uint) bool uses alloc:
+ value=json.obj_get_str(raw,key) else return false
+ fits(value,lo,hi)
+
+// The iterator already checked JSON syntax. Borrow unescaped strings in place.
+pkg string(value str,escaped *Buf) ?str uses alloc: name(wire.unquote(value)?,escaped)
+
+// A translated option name must avoid every sibling default and its own locale's other names.
+pkg struct OptionNames:
+ defaults,translated,by_locale owned_set.OwnedStrSet
+
+_size(value str,hi uint,identifier bool) ?uint:
+ if value=="": return none
+ length(value,hi,identifier)
+
+// Count the longest spelling of this field, including the default.
+pkg localized(value,translations str,hi uint,identifier bool=false,names ?*OptionNames=none) ?uint uses alloc:
+ longest=_size(value,hi,identifier)?
+ if seen=names:
+  if seen.translated.has(value)||!seen.defaults.add(value): return none
+ if translations in "","null": return longest
+ it=json.obj_iter(translations)
+ locales=owned_set.new()
+ key Buf
+ text Buf
+ while pair=it.next():
+  attr,raw=pair
+  code=name(attr,&key)?
+  if locale.name(code)==none||!locales.add(code): return none
+  label=string(raw,&text)?
+  longest max=_size(label,hi,identifier)?
+  if seen=names:
+   if label==value: continue
+   if seen.defaults.has(label)||!seen.by_locale.add(f"{code}/{label}"): return none
+   _=seen.translated.add(label)
+ if it.ok(): longest else: none
+
+struct _Choice: name,name_localizations,value str
+
+// Option types 3, 4 and 10 accept choices. A standalone autocomplete result can use any of them.
+pkg choice_size(raw str,option_type uint) ?uint uses alloc:
+ it=json.arr_iter(raw)
+ count=0
+ size=0
+ escaped Buf
+ while item=it.next():
+  if count==25: return none
+  c=read<_Choice>(item)?
+  label=string(c.name,&escaped)?
+  size+=localized(label,c.name_localizations,100)?
+  value=c.value
+  if value?[0]=='"':
+   if !(option_type in 0,3): return none
+   size+=length(string(value,&escaped)?,100)?
+  else:
+   if option_type==4:
+    n=str.parse_i64_strict(value) !_: return none
+    if n< -9007199254740991||n>9007199254740991: return none
+   else:
+    if !(option_type in 0,10): return none
+    parser=json.parser(value)
+    n=parser.parse_f64()?
+    if !(-9007199254740992.0<=n<=9007199254740992.0): return none
+   size+=value.len
+  count++
+ if it.ok(): size else: none
+
+pkg choices(raw str,option_type uint=0) bool uses alloc: choice_size(raw,option_type)!=none
+
+test "choice kinds enforce primitive values and safe integer bounds":
+ assert(choices("[]"))
+ assert(choices("[{\"name\":\"x\",\"value\":1.25}]",10))
+ assert(choices("[{\"name\":\"x\",\"value\":-9007199254740991}]",4))
+ assert(!choices("[{\"name\":\"x\",\"value\":9007199254740992}]",4))
+ assert(!choices("[{\"name\":\"x\",\"value\":\"one\"}]",4))
+ assert(!choices("[{\"name\":\"x\",\"value\":42}]",3))
+ assert(!choices("[{\"name\":\"x\",\"value\":true}]"))
+ assert(!choices("[{\"name\":\"x\",\"value\":1e100}]"))
+ assert(!choices("[{}]"))
+
+/// Keep each supplied object a single JSON value when composing nested arrays.
+pkg list(items ?const []str,lo,hi uint) Buf!badlist uses alloc:
+ entries=items else {
+  lo==0 else badlist
+  return str.buf_new()
+ }
+ lo<=entries.len<=hi else badlist
+ result=json.array()
+ for item in entries:
+  str.starts_with(str.trim_left(item),"{")&&json.validate(item) else badlist
+  result.add_raw(item)
+ result.into_buf()
+
+test "lists reject extra JSON, malformed values and wrong lengths":
+ assert(list(none,0,1)?=="")
+ assert(list(["{}","{}"],1,2)?=="[{},{}]")
+ for item in ["null","[]","{}x","{},{}","{}],\"x\":1"]:
+  _=list([item],1,2) !badlist: continue
+  assert(false)
+ _=list(none,1,1) !badlist: return
+ assert(false)

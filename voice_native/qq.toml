@@ -1,0 +1,8 @@
+name = "voice_native"
+version = "0.1.0"
+entry = "src/lib.qq"
+src = "src"
+
+[link]
+libs = ["dave"]
+c_sources = ["src/media.c"]

@@ -1,0 +1,105 @@
+/// Binary-safe multipart bodies. File data is borrowed only while building the body.
+import std/json
+import std/rand
+import std/str
+import std/unicode
+
+struct File: name,data,content_type str
+struct Part: name,data,filename,content_type str
+struct Body: content_type,data Buf
+
+_boundary() Buf!rand uses io alloc:
+ nonce byte[18]
+ rand.fill_random(nonce[..])?
+ boundary=str.buf_from("qqcord-")
+ boundary.push_hex_slice(nonce[..])
+ boundary
+
+_safe(s str) bool:
+ if s==""||!unicode.is_utf8_no_c0(s): return false
+ for c in s:
+  if c in '"','\\','/',127: return false
+ true
+
+pkg header(s str) bool:
+ for c in s:
+  if c<32||c>126: return false
+ true
+
+_add(dst *Buf,boundary str,p Part)!badfile uses alloc:
+ _safe(p.name)&&header(p.content_type) else badfile
+ dst.push("--")
+ dst.push(boundary)
+ dst.push("\r\nContent-Disposition: form-data; name=\"")
+ dst.push(p.name)
+ dst.push("\"")
+ ct=p.content_type
+ if p.filename!="":
+  _safe(p.filename)&&p.filename!="."&&p.filename!=".." else badfile
+  dst.push("; filename=\"")
+  dst.push(p.filename)
+  dst.push("\"")
+  if ct=="": ct="application/octet-stream"
+ if ct!="":
+  dst.push("\r\nContent-Type: ")
+  dst.push(ct)
+ dst.push("\r\n\r\n")
+ dst.push(p.data)
+ dst.push("\r\n")
+
+_finish(boundary str,data Buf) Body uses alloc:
+ data.push("--")
+ data.push(boundary)
+ data.push("--\r\n")
+ .{content_type=f"multipart/form-data; boundary={boundary}" =data}
+
+/// Explicit field names for sticker, application and invite CSV uploads.
+form(parts const []Part) Body!badfile|rand uses alloc io:
+ parts.len>0 else badfile
+ boundary=_boundary()?
+ out=str.buf_new()
+ for part in parts: _add(&out,boundary,part)?
+ _finish(boundary,out)
+
+/// files[n] uses the zero-based file index as the attachment ID.
+attachments(payload str,files const []File) Body!badfile|badjson|rand uses alloc io:
+ 1<=files.len<=10 else badfile
+ if payload!=""&&(!str.starts_with(str.trim_left(payload),"{")||!json.validate(payload)): fail badjson
+ boundary=_boundary()?
+ out=str.buf_new()
+ if payload!="": _add(&out,boundary,.{name="payload_json" data=payload content_type="application/json"})?
+ for i..files.len:
+  f=&files[i]
+  f.name!="" else badfile
+  field=f"files[{i}]"
+  _add(&out,boundary,.{name=field.as_str() filename=f.name data=f.data content_type=f.content_type})?
+ _finish(boundary,out)
+
+import std/multipart
+
+test "multipart round trip keeps binary, field indices and escaped JSON":
+ files=[File{name="one.txt" data="\x00\xff\r\n"},File{"two.png" "img" "image/png"}]
+ msg=attachments("{\"content\":\"hi\"}",files)?
+ reader=multipart.reader(msg.data,msg.content_type.as_str())?
+ meta=reader.next()? else fail missing
+ assert(meta.name=="payload_json"&&meta.data=="{\"content\":\"hi\"}"&&meta.content_type=="application/json")
+ a=reader.next()? else fail missing
+ assert(a.name=="files[0]"&&a.filename=="one.txt"&&a.content_type=="application/octet-stream"&&a.data=="\x00\xff\r\n")
+ b=reader.next()? else fail missing
+ assert(b.name=="files[1]"&&b.content_type=="image/png"&&b.data=="img")
+ assert(reader.next()?==none)
+
+test "form fields and file parts":
+ body=form([Part{name="name" data="Cocoa"},Part{name="file" filename="c.png" data="X"}])?
+ it=multipart.reader(body.data,body.content_type.as_str())?
+ field=it.next()? else fail missing
+ assert(field.data=="Cocoa"&&field.filename==none&&field.content_type=="")
+ file=it.next()? else fail missing
+ assert(file.name=="file"&&file.filename=="c.png")
+
+test "reject header injection and invalid payload_json":
+ for file in [File{},File{name="x\r\n"},File{name="evil\""},File{name="a/b"},File{name=".."},File{name="ok" content_type="text/plain\r\nx: z"}]:
+  _=attachments("",[file]) catch {badfile: continue}?
+  assert(false)
+ _=attachments("[]",[File{name="ok"}]) catch {badjson: return}?
+ assert(false)

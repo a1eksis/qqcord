@@ -1,0 +1,185 @@
+/// Gateway JSON framing. Store offsets so the original buffer can move to a handler.
+
+import std/bytes
+import std/gzip
+import std/json
+import std/str
+
+pkg const MAX_OUT=4096
+pkg struct Packet:
+ op,sequence uint
+ _t0,_t1,_d0,_d1 uint
+
+pkg Packet.name(raw str) str: raw[_t0.._t1]
+pkg Packet.data(raw str) str: raw[_d0.._d1]
+
+pkg parse(raw str) Packet!badgateway:
+ it=json.obj_iter(raw)
+ p Packet
+ seen=0
+ numbered=false
+ while field=it.next_span_with_u64():
+  k0,k1,a,b,n=field
+  match raw[k0..k1]:
+   "op":
+    seen&1==0 else badgateway
+    p.op=n else badgateway
+    seen|=1
+   "d":
+    seen&2==0 else badgateway
+    p._d0=a
+    p._d1=b
+    seen|=2
+   "t":
+    seen&4==0 else badgateway
+    seen|=4
+    if raw[a..b]=="null": continue
+    b-a>2&&raw[a]=='"' else badgateway
+    for ch in raw[a+1..b-1]:
+     'A'<=ch<='Z'||ch=='_'||str.is_digit(ch) else badgateway
+    p._t0=a+1
+    p._t1=b-1
+   "s":
+    seen&8==0 else badgateway
+    seen|=8
+    if raw[a..b]=="null": continue
+    p.sequence=n else badgateway
+    numbered=true
+   _: !str.contains(raw[k0..k1],"\\") else badgateway
+ it.ok()&&seen&1!=0 else badgateway
+ if p.op==0: seen==15&&p._t0!=0&&numbered else badgateway
+ else: p._t0==0&&!numbered else badgateway
+ p
+
+pkg wrap(op uint,raw str) Buf!toolarge uses alloc:
+ raw.len<=MAX_OUT else toolarge
+ obj=json.object(16+raw.len)
+ obj.add_u64("op",op)
+ obj.add_raw("d",raw)
+ obj.finish().len<=MAX_OUT else toolarge
+ obj.into_buf()
+
+const _MAX_IN=16_777_216
+const _RETAIN=256*1024
+const _FLUSH="\x00\x00\xff\xff"
+
+// RFC 1950 CMF/FLG with DEFLATE, a valid window and no preset dictionary.
+_window(header str) uint!badgateway:
+ header.len>=2&&header[0]&15==8&&header[0]>>4<=7&&header[1]&32==0&&bytes.read_u16_be(header,0)%31==0 else badgateway
+ 1<<(8+(header[0]>>4))
+
+/// One zlib-stream dictionary per socket. Allocates nothing until its first binary message.
+pkg struct Stream:
+ _wire,_out Buf
+ _window_size,_history,_base uint
+
+// A Z_SYNC_FLUSH boundary is byte-aligned. Seed the next raw DEFLATE stream
+// with a nonfinal stored block containing the previous window. The QQ inflater
+// can then resolve cross-packet distances without retaining an entire session.
+pkg Stream.push(chunk str,limit uint=_MAX_IN) ?Buf!badgateway uses alloc:
+ _wire.len-_base+chunk.len<=limit else badgateway
+ _wire.push(chunk)
+ if _window_size==0&&_wire.len>=2: _window_size=_window(_wire)?
+ str.ends_with(_wire.as_str()[_base..],_FLUSH) else return none
+ offset=if _base==0: 2 else: _base-_history-5
+ // Complete only this decode with a final empty stored block.
+ _wire.push("\x01\x00\x00\xff\xff")
+ _out.push("\x00\x00\x00\x00\x00")
+ gzip.inflate_into(_wire.as_str()[offset..],&_out,limit+_history) !_: fail badgateway
+ first=5+_history
+ _out.len>first else badgateway
+ raw=str.buf_from(_out.as_str()[first..])
+ _history=_out.len-5
+ _history min=_window_size
+ // Swap staging buffers to reuse the decoded tail directly as the next dictionary.
+ if _wire.cap>_RETAIN: _=_wire.take()
+ _wire.clear()
+ if _out.cap>_RETAIN:
+  _wire.push(_out.as_str()[_out.len-_history-5..])
+  _=_out.take()
+ else:
+  spare=_wire.take()
+  next=_out.take()
+  drop_val(&_wire)
+  drop_val(&_out)
+  _wire=next
+  _out=spare
+ _base=_wire.len
+ start=_base-_history-5
+ _wire[start]=0
+ bytes.write_u16_le(_wire[..],start+1,_history)
+ bytes.write_u16_le(_wire[..],start+3,_history^0xffff)
+ raw
+
+// Discord's per-packet compression uses independent RFC 1950 streams.
+pkg inflate(wire str) Buf!badgateway uses alloc:
+ wire.len>=6 else badgateway
+ _=_window(wire)?
+ end=wire.len-4
+ raw=gzip.inflate_str(wire[2..end],_MAX_IN) !_: fail badgateway
+ a=1
+ b=0
+ for ch in raw:
+  a+=ch
+  b+=a
+ (b%65521)<<16|a%65521==bytes.read_u32_be(wire,end) else badgateway
+ raw
+
+test "dispatch packet retains wire data without narrowing IDs":
+ raw="{\"d\":{\"id\":\"18446744073709551615\"},\"s\":72,\"t\":\"NEW_EVENT_2\",\"op\":0,\"extra\":true}"
+ p=parse(raw)?
+ assert(p.op==0&&p.sequence==72&&p.name(raw)=="NEW_EVENT_2")
+ assert(p.data(raw)=="{\"id\":\"18446744073709551615\"}")
+ ack=parse("{\"op\":11,\"t\":null,\"s\":null}")?
+ assert(ack.op==11)
+
+test "malformed dispatch and ambiguous control frames do not reach handlers":
+ for raw in ["","[]","{}","{\"op\":\"0\"}","{\"op\":1,\"op\":0}","{\"op\":7}x","{\"op\":10,\"d\":1,\"d\":1}","{\"op\":7,\"t\":\"A\"}","{\"op\":0,\"t\":\"A\",\"s\":1}","{\"op\":0,\"d\":{},\"s\":null,\"t\":\"ABC\"}","{\"op\":0,\"d\":1,\"s\":-1,\"t\":\"X\"}","{\"op\":0,\"t\":\"A X\",\"s\":1,\"d\":1}"]:
+  rejected=false
+  _=parse(raw) !badgateway: rejected=true
+  assert(rejected)
+
+test "duplicate and escaped protocol keys are ambiguous even with null values":
+ for raw in ["{\"op\":11,\"s\":null,\"s\":null}","{\"op\":11,\"t\":null,\"t\":null}","{\"op\":7,\"\\u006fp\":11}","{\"op\":0,\"t\":null,\"d\":0,\"s\":0}"]:
+  rejected=false
+  _=parse(raw) !badgateway: rejected=true
+  assert(rejected)
+
+test "entire serialized command must fit 4096 bytes":
+ raw=str.repeat("0",4083)
+ fits=wrap(3,raw)?
+ assert(fits.len==4096)
+ raw.push("0")
+ _=wrap(3,raw) !toolarge: return
+ assert(false)
+
+test "payload compression validates framing, deflate and Adler-32":
+ wire="\x78\x9c\xab\x56\xca\x2f\x50\xb2\x32\x34\xac\x05\x00\x0e\x19\x02\xb8"
+ decoded=inflate(wire)?
+ assert(decoded.as_str()=="{\"op\":11}")
+ for bad in ["","abcdef",wire[..wire.len-1],"\x78\x9c\xab\x56\xca\x2f\x50\xb2\x32\x34\xac\x05\x00\x0e\x19\x02\x30","\x78\x9c\x58\x58\x58\x58\x0e\x19\x02\xb8"]:
+  rejected=false
+  _=inflate(bad) !badgateway: rejected=true
+  assert(rejected)
+
+test "zlib-stream joins split flushes, retains the DEFLATE window and bounds each packet":
+ // One zlib.compressobj, Z_SYNC_FLUSH between values. The second uses a prior distance.
+ a="\x78\x9c\xec\xc1\xc9\x09\xc0\x20\x00\x00\xb0\x89\x1c\xc2\x51\x04\x05\x8b\x0f\xf1\x7a\x74\x7b\x07\x31\x49\x8c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x2b\xc6\xe9\xad\xa5\xb0\x6a\x9a\x25\x87\xfa\xad\xdd\xe7\x7f\x01\x00\x00\xff\xff"
+ b="\xc2\x2a\x08\x00\x00\x00\xff\xff"
+ decoder Stream
+ assert(decoder.push(a[..1])?==none)
+ assert(decoder.push(a[1..a.len-2])?==none)
+ first=decoder.push(a[a.len-2..])? else fail missing
+ assert(first.len==33021&&decoder._history==32768)
+ for _..4:
+  part=decoder.push(b)? else fail missing
+  assert(part.as_str()=="quokka-shared-history")
+ for raw in [b,"bad\x00\x00\xff\xff","\x78\x9c\x07\x00\x00\xff\xff","\x78\x9c\x03\x00\x00\x00\xff\xff"]:
+  fresh Stream
+  _=fresh.push(raw) !badgateway: continue
+  assert(false)
+ rejected=0
+ for n in [a.len-1,1024]:
+  fresh Stream
+  _=fresh.push(a,n) !badgateway: rejected++
+ assert(rejected==2)

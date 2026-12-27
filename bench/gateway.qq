@@ -1,0 +1,73 @@
+/// In-memory dispatch benchmark. Includes JSON message construction and real socket-to-handler queues.
+import src/gateway
+import std/par
+import std/vec
+import std/os
+import std/json
+import std/str
+import std/ws
+import std/time
+
+const _HEAD="{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"s\":"
+const _TAIL=",\"d\":{\"id\":\"18446744073709551615\",\"channel_id\":\"123456789012345678\",\"guild_id\":\"321098765432109876\",\"author\":{\"id\":\"235678901234567890\",\"username\":\"quokka\",\"global_name\":\"Cocoa\",\"bot\":false},\"content\":\"A realistic message from the hottest channel in our community. Hello there!\",\"timestamp\":\"2026-01-01T00:00:00.000000+00:00\",\"mentions\":[],\"attachments\":[],\"embeds\":[],\"type\":0}}"
+
+struct Script: count uint
+struct Peer: n,i uint,ack bool
+Script.open(host str) Peer!net|badws|rand|badcert: Peer{n=count}
+
+Peer.send(op byte,data str)!net|rand|badws:
+ op==ws.OP_TEXT else badws
+ ack=json.obj_get(data,"op")=="1"
+
+Peer.finish(code half=1000): return
+
+Peer.read(ms int) ?(byte,Buf)!net|rand|badws uses alloc sync:
+ if ack:
+  ack=false
+  return (ws.OP_TEXT,str.buf_from("{\"op\":11}"))
+ i++
+ if i==1: return (ws.OP_TEXT,str.buf_from("{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}"))
+ if i==2: return (ws.OP_TEXT,str.buf_from("{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"session_id\":\"test\",\"resume_gateway_url\":\"wss://gateway.discord.gg\"}}"))
+ if i<=n+2:
+  msg=str.buf_with_cap(_HEAD.len+20+_TAIL.len)
+  msg.push(_HEAD)
+  msg.push_u64(i-1)
+  msg.push(_TAIL)
+  return (ws.OP_TEXT,msg)
+ time.sleep_ms(1)
+ none
+
+struct _Work: id,count,n uint
+
+_run(j _Work) uint uses alloc io net sync:
+ seen=0
+ gateway.run_with(Script{j.n},"fixture",.{shard_id=j.id shard_count=j.count},|conn,event|{
+  if event.name()=="READY" {return seen==0}
+  if event.name()!="MESSAGE_CREATE"||event.sequence()!=seen+2 {return false}
+  seen++
+  seen<j.n
+ }) !_: return 0
+ seen
+
+main()!usage|thread|dropped uses alloc io net sync:
+ n=str.parse_u64_strict(os.arg_at(1)??"1000000") !_: fail usage
+ workers=str.parse_u64_strict(os.arg_at(2)??"1") !_: fail usage
+ 1<=workers<=64&&workers<=n<=100000000 else usage
+ jobs=vec.with_cap<par.Future<uint>>(workers)
+ start=os.now_ns()
+ for id..workers:
+  count=n/workers
+  if id<n%workers: count++
+  jobs.push(par.go(_run,_Work{id,workers,count})?)
+ seen=0
+ for i..workers: seen+=jobs[i].join()
+ elapsed=os.now_ns()-start
+ elapsed max=1
+ seen==n else dropped
+ report=json.object()
+ report.add_str("scenario","gateway_dispatch")
+ report.add_u64("events",seen)
+ report.add_u64("shards",workers)
+ report.add_u64("ns",elapsed)
+ report.add_u64("events_per_second",seen*1000000000/elapsed)
+ puts(report.finish())

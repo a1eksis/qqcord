@@ -1,0 +1,46 @@
+/// Join muted and deafened. Verify the Voice Gateway and UDP transport, then leave.
+import src/gateway
+import src/intents
+import src/voice
+import voice_native/src/lib as native
+import std/context
+import std/os
+import std/time
+
+_probe(request voice.Join,ctx *context.Context)!voice.Error uses alloc io net sync:
+ driver=native.media()?
+ call=voice.connect(request,&driver)?
+ while !ctx.done():
+  if event=call.poll()?:
+   match event:
+    .closed(_): fail net
+    _: {}
+  if call.selected():
+   call.finish()?
+   return
+ fail timeout
+
+main()!gateway.Error|badvoice|timeout|probe_failed uses alloc io net sync:
+ token=os.env("DISCORD_TOKEN") else badtoken
+ guild=os.env_or("DISCORD_GUILD_ID","")
+ channel=os.env_or("DISCORD_VOICE_CHANNEL_ID",os.env_or("DISCORD_CHANNEL_ID",""))
+ pending=voice.join(guild,channel,os.env_or("DISCORD_APPLICATION_ID",""))?
+ ctx=context.with_timeout(none,time.from_sec(30))
+ wait=ctx.clone()
+ ok=false
+ gateway.run(token,.{intents=intents.GUILD_VOICE_STATES},|conn,event|{
+  if event.name()=="READY" {
+   conn.voice(guild,channel,mute=true,deaf=true) !_: return false
+  }
+  paired=pending.update(event.name(),event.data()) !_: return false
+  if !paired {return true}
+  success=true
+  _probe(pending.take(),&wait) !_: success=false
+  conn.voice(guild,"") !_: return false
+  ok=success
+  false
+ },&ctx)?
+ if !ok:
+  if ctx.done(): fail timeout
+  fail probe_failed
+ puts("Voice Gateway and UDP negotiated. Left the channel without sending audio.")

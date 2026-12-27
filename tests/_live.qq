@@ -1,0 +1,17 @@
+/// Only print route templates, status and Discord error codes.
+import src/rest
+import src/route: Route
+import src/upload
+import std/io
+import std/json
+
+call(bot *rest.Client,r Route,body str="",files ?const []upload.File=none) Buf!rest.Error|api uses alloc io net sync:
+ resp=bot.request(r,body,files=files)?
+ rest.check(&resp) !api:
+  io.eprintln(f"{r.method} {r.pattern} returned HTTP {resp.status}, Discord code {rest.code(&resp)??0}")
+  fail api
+ resp.into_body()
+
+matches(raw,key,value str) bool uses alloc:
+ field=json.obj_get_str(raw,key) else return false
+ field.as_str()==value

@@ -1,0 +1,176 @@
+/// JSON cache primitives. Gateway updates can omit fields and can explicitly clear them.
+import _wire as wire
+import std/json
+import std/owned_map: OwnedStrMap
+import std/str
+
+import _fields as fields
+
+// GUILD_CREATE can contain tens of thousands of members. Split the arrays once.
+pkg struct Snapshot:
+ id,channels,threads,members,presences,voices str
+ unavailable bool
+ raw Buf
+
+pkg unavailable(value str) bool!badevent:
+ value in "","false","true" else badevent
+ value=="true"
+
+pkg snapshot(doc str) Snapshot!badevent uses alloc:
+ result=Snapshot{}
+ seen_unavailable=false
+ out=json.object()
+ key=str.buf_new()
+ it=json.obj_iter(doc)
+ while pair=it.next():
+  raw,value=pair
+  name=fields.name(raw,&key) else badevent
+  match name:
+   "channels": result.channels=value
+   "threads": result.threads=value
+   "members": result.members=value
+   "presences": result.presences=value
+   "voice_states": result.voices=value
+   _:
+    if name=="id":
+     result.id=="" else badevent
+     result.id=wire.id(value) else badevent
+    if name=="unavailable":
+     !seen_unavailable else badevent
+     seen_unavailable=true
+     result.unavailable=unavailable(value)?
+    out.add_raw(name,value)
+ it.ok()&&result.id!="" else badevent
+ result.raw=out.into_buf()
+ result
+
+// Borrow small patches on the stack. Larger patches use an index to bound lookup cost.
+struct _Change: key,value str
+struct _Patch:
+ items _Change[8]
+ count uint
+ index OwnedStrMap<str>
+
+_Patch.get(key str) ?str:
+ for i..count:
+  if items[i].key==key: return items[i].value
+ index.get(key)
+
+_Patch.remove(key str):
+ if count==0:
+  _=index.remove(key)
+  return
+ for i..count:
+  if items[i].key==key:
+   count--
+   items[i]=items[count]
+   return
+
+pkg merge(before,delta str,guild bool=false,nested bool=true) Buf!badevent uses alloc:
+ patch _Patch
+ key=str.buf_new()
+ it=json.obj_iter(delta)
+ while pair=it.next():
+  raw,value=pair
+  name=fields.name(raw,&key) else badevent
+  if guild&&(name in "channels","threads","members","presences","voice_states"): continue
+  // Escaped keys borrow scratch space, so the index must own them.
+  if patch.count<patch.items.len&&patch.index.is_empty()&&name.len==raw.len:
+   i=0
+   while i<patch.count&&patch.items[i].key!=raw: i++
+   patch.items[i]=.{raw,value}
+   if i==patch.count: patch.count++
+  else:
+   for i..patch.count: patch.index.set(patch.items[i].key,patch.items[i].value)
+   patch.count=0
+   patch.index.set(name,value)
+ it.ok() else badevent
+ out=json.object(before.len+delta.len)
+ if before!="":
+  prior=json.obj_iter(before)
+  while pair=prior.next():
+   raw,value=pair
+   name=fields.name(raw,&key) else badevent
+   if delta_value=patch.get(name):
+    if nested&&value[0]=='{'&&delta_value[0]=='{'&&(name in "user","author","member","thread_metadata"):
+     child=merge(value,delta_value,nested=false)?
+     out.add_raw(name,child)
+    else: out.add_raw(name,delta_value)
+    patch.remove(name)
+   else: out.add_raw(name,value)
+  prior.ok() else badevent
+ for i..patch.count: out.add_raw(patch.items[i].key,patch.items[i].value)
+ for name,_ in patch.index:
+  value=patch.index.get(name) else badevent
+  out.add_raw(name,value)
+ out.into_buf()
+
+/// Place the changed field last so hot counters can be rewritten in place.
+pkg field(raw,key,value str) Buf!badevent uses alloc:
+ out=json.object(raw.len+key.len+value.len+4)
+ buf=str.buf_new()
+ it=json.obj_iter(raw)
+ while pair=it.next():
+  attr,old=pair
+  name=fields.name(attr,&buf) else badevent
+  if name!=key: out.add_raw(name,old)
+ it.ok() else badevent
+ out.add_raw(key,value)
+ out.into_buf()
+
+pkg find(raw,section,id str) ?str:
+ arr=json.obj_get(raw,section)?
+ it=json.arr_iter(arr)
+ while entry=it.next():
+  if wire.field(entry)==id: return entry
+ none
+
+pkg edit(raw,section,id,value str) Buf!badevent uses alloc:
+ out=json.array()
+ it=json.arr_iter(json.obj_get(raw,section)??"[]")
+ found=false
+ while entry=it.next():
+  if wire.field(entry)!=id: out.add_raw(entry)
+  elif value!="":
+   updated=merge(entry,value)?
+   out.add_raw(updated)
+   found=true
+ it.ok() else badevent
+ if !found&&value!="": out.add_raw(value)
+ field(raw,section,out.finish())?
+
+pkg set(map *OwnedStrMap<Buf>,key,value str)!badevent uses alloc:
+ if old=map.get_ref(key):
+  if old.as_str()==value: return
+  updated=merge(old.as_str(),value)?
+  map.set(key,updated)
+ else: map.set(key,str.buf_from(value))
+
+pkg load(map *OwnedStrMap<Buf>,arr str,voice bool=false)!badevent uses alloc:
+ if arr=="": return
+ it=json.arr_iter(arr)
+ while entry=it.next():
+  id=if voice: wire.field(entry,"user_id") else: wire.user(entry)
+  uid=id else badevent
+  map.set(uid,str.buf_from(entry))
+ it.ok() else badevent
+
+pkg chunk(arr str) Vec<(str,str)>!badevent uses alloc:
+ rows Vec<(str,str)>
+ if arr=="": return rows
+ it=json.arr_iter(arr)
+ while entry=it.next():
+  id=wire.user(entry) else badevent
+  rows.push((id,entry))
+ it.ok() else badevent
+ rows
+
+test "patches retain omitted values, replace nulls and preserve escaped names":
+ old="{\"name\":\"ä\",\"x\\\"\":1,\"b\":2}"
+ next=merge(old,"{\"b\":null}")?
+ assert(next=="{\"name\":\"ä\",\"x\\\"\":1,\"b\":null}")
+
+ many=merge(next,"{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"x\\\"\":10}")?
+ assert(json.obj_get(many,"i")=="9"&&json.obj_get(many,"b")=="2"&&json.obj_get(many,"x\"")=="10")
+ escaped=merge(old,"{\"\\u0062\":3}")?
+ assert(json.obj_get(escaped,"b")=="3")

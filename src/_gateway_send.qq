@@ -1,0 +1,393 @@
+/// Application commands. The Gateway worker owns all socket I/O.
+
+import _gateway_codec as codec
+import intents
+import snowflake
+import std/json
+import std/par
+import std/str
+import std/sync
+import std/url as uri
+
+enum Activity: playing streaming listening watching custom competing
+
+_status(s str) bool:
+ match s:
+  "online"|"idle"|"dnd"|"invisible"|"offline": true
+  _: false
+
+_stream_url(link str) bool:
+ u=uri.parse(link) !_: return false
+ if u.scheme!="https"||u.port!=443||u.path.len<2: return false
+ match u.host:
+  "twitch.tv"|"youtube.com"|"www.twitch.tv"|"www.youtube.com": true
+  _: false
+
+/// Build an initial or updated presence. Omit name to clear activities.
+presence(name str="",kind Activity=Activity.playing,status str="online",url str="",since_ms uint=0,afk bool=false) Buf!badpresence uses alloc:
+ _status(status)&&str.is_utf8(name)&&str.is_utf8(url) else badpresence
+ name.len<=codec.MAX_OUT&&url.len<=codec.MAX_OUT else badpresence
+ if kind==Activity.streaming: name.len>0&&_stream_url(url) else badpresence
+ else: url.len==0 else badpresence
+ list=json.array()
+ if name.len!=0:
+  activity=json.object()
+  activity.add_u64("type",kind as uint)
+  if kind==Activity.custom:
+   activity.add_str("name","Custom Status")
+   activity.add_str("state",name)
+  else: activity.add_str("name",name)
+  if url.len!=0: activity.add_str("url",url)
+  list.add_raw(activity.finish())
+ p=json.object()
+ p.add_str("status",status)
+ p.add_bool("afk",afk)
+ if since_ms==0: p.add_null("since") else: p.add_u64("since",since_ms)
+ p.add_raw("activities",list.finish())
+ p.into_buf()
+
+pkg valid_presence(raw str) bool uses alloc:
+ status=json.obj_get_str(raw,"status") else return false
+ activities=json.obj_get(raw,"activities") else return false
+ afk,since=json.obj_get_pair(raw,"afk","since") else return false
+ if since!="null": _=str.parse_u64_strict(since) !_: return false
+ if !_status(status)||!(afk=="true"||afk=="false"): return false
+ it=json.arr_iter(activities)
+ while act=it.next():
+  typ,name=json.obj_get_pair(act,"type","name") else return false
+  kind=str.parse_u64_strict(typ) !_: return false
+  if kind>5||name.len<=2||name[0]!='"': return false
+  if kind==1:
+   link=json.obj_get_str(act,"url") else return false
+   if !_stream_url(link): return false
+ it.ok()
+
+pkg struct Request:
+ op,guild uint
+ wire Buf
+ close_code half
+
+// A write and its response share one lock. Only the socket worker consumes the queue.
+struct _Writer:
+ queue par.Shared<sync.Chan<Request>>
+ ack par.Shared<sync.Chan<bool>>
+
+/// A sender for one socket. latency_ms is absent before the first heartbeat ACK.
+struct Connection:
+ _writer par.SharedLock<_Writer>
+ _intents uint
+ latency_ms ?uint
+
+pkg connection(queue par.Shared<sync.Chan<Request>>,ack par.Shared<sync.Chan<bool>>,flags uint) Connection uses alloc sync:
+ Connection{_writer=par.shared_lock(_Writer{queue,ack}) _intents=flags}
+
+/// Move a clone to another worker. Replace it on READY or RESUMED.
+Connection.clone() Connection uses sync: Connection{_writer.clone(),_intents,latency_ms}
+
+type SendError=badcommand|toolarge|disconnected|ratelimited
+
+Connection._request(req Request)!SendError uses alloc sync:
+ guard=_writer.lock()
+ w=guard.as_mut()
+ queue=w.queue.clone()
+ ack=w.ack.clone()
+ queue.as_ref().try_send(req) else disconnected
+ ok=ack.as_ref().recv() else disconnected
+ ok else ratelimited
+
+Connection._submit(op uint,raw str,guild uint=0)!SendError uses alloc sync:
+ wire=codec.wrap(op,raw)?
+ _request(Request{=op guild wire})?
+
+/// Stop the shard with a WebSocket close code. This also stops automatic reconnects.
+Connection.disconnect(code half=1000)!SendError uses alloc sync:
+ 1000<=code<=1003||1007<=code<=1014||3000<=code<=4999 else badcommand
+ _request(Request{close_code=code})?
+
+/// Send raw d JSON for a documented application opcode. Session controls belong to the worker.
+Connection.send(op uint,data str)!SendError uses alloc sync:
+ data.len<=codec.MAX_OUT else toolarge
+ guild=0
+ match op:
+  3: return update_presence(data)?
+  4|31|43:
+   key=if op==31: "guild_ids" else: "guild_id"
+   json.obj_get(data,key)!=none else badcommand
+  8:
+   id=json.obj_get_str(data,"guild_id") else badcommand
+   target=snowflake.parse(id) !_: fail badcommand
+   if json.obj_get(data,"presences")=="true": _intents&intents.GUILD_PRESENCES!=0 else badcommand
+   if json.obj_get(data,"query")=="\"\"":
+    _intents&intents.GUILD_MEMBERS!=0 else badcommand
+    if json.obj_get(data,"limit")=="0": guild=target
+  _: fail badcommand
+ _submit(op,data,guild)?
+
+/// Set the complete presence, including custom JSON with multiple activities.
+Connection.update_presence(raw str)!SendError uses alloc sync:
+ raw.len<=codec.MAX_OUT else toolarge
+ valid_presence(raw) else badcommand
+ _submit(3,raw)?
+
+/// Join or move to channel_id. Use "" to leave the guild's voice channel.
+Connection.voice(guild_id,channel_id str,mute bool=false,deaf bool=false)!SendError uses alloc sync:
+ snowflake.valid(guild_id)&&(channel_id==""||snowflake.valid(channel_id)) else badcommand
+ d=json.object()
+ d.add_str("guild_id",guild_id)
+ if channel_id=="": d.add_null("channel_id") else: d.add_str("channel_id",channel_id)
+ d.add_bool("self_mute",mute)
+ d.add_bool("self_deaf",deaf)
+ _submit(4,d.finish())?
+
+_ids(ids const []str) Buf!badcommand|toolarge uses alloc:
+ ids.len>0 else badcommand
+ a=json.array()
+ for id in ids:
+  snowflake.valid(id) else badcommand
+  a.add_str(id)
+  a.buf.len<=codec.MAX_OUT else toolarge
+ a.into_buf()
+
+Connection._member_packet(guild_id,query,ids str,limit uint,nonce str,presences bool) Request!badcommand|toolarge uses alloc:
+ guild=snowflake.parse(guild_id) !_: fail badcommand
+ nonce.len<=32&&str.is_utf8(nonce) else badcommand
+ !presences||_intents&intents.GUILD_PRESENCES!=0 else badcommand
+ d=json.object()
+ d.add_str("guild_id",guild_id)
+ if nonce.len>0: d.add_str("nonce",nonce)
+ if presences: d.add_bool("presences",true)
+ if ids!="": d.add_raw("user_ids",ids)
+ else:
+  query.len<=codec.MAX_OUT else toolarge
+  str.is_utf8(query)&&limit<=100 else badcommand
+  if query=="": _intents&intents.GUILD_MEMBERS!=0 else badcommand
+  d.add_str("query",query)
+  d.add_u64("limit",limit)
+ all=ids==""&&query==""&&limit==0
+ wire=codec.wrap(8,d.finish())?
+ Request{op=8 =wire guild=if all: guild else: 0}
+
+// Only the decimal guild ID varies in size. Preflight every frame without buffering the batch.
+Connection._members(guild_ids const []str,query,ids str,limit uint,nonce str,presences bool)!SendError uses alloc sync:
+ guild_ids.len>0 else badcommand
+ first=_member_packet(guild_ids[0],query,ids,limit,nonce,presences)?
+ base=first.wire.len-guild_ids[0].len
+ for id in guild_ids[1..]:
+  snowflake.valid(id) else badcommand
+  base+id.len<=codec.MAX_OUT else toolarge
+ _request(first)?
+ for id in guild_ids[1..]:
+  _request(_member_packet(id,query,ids,limit,nonce,presences)?)?
+
+/// Request a prefix or all members. Responses arrive as GUILD_MEMBERS_CHUNK.
+Connection.members(guild_id str,query str="",limit uint=0,nonce str="",presences bool=false)!SendError uses alloc sync:
+ members_many([guild_id],query,limit,nonce,presences)?
+
+/// Send a separate member request for each guild on this shard, in input order.
+Connection.members_many(guild_ids const []str,query str="",limit uint=0,nonce str="",presences bool=false)!SendError uses alloc sync:
+ _members(guild_ids,query,"",limit,nonce,presences)?
+
+/// Request up to 100 users from one guild.
+Connection.members_by_id(guild_id str,user_ids const []str,nonce str="",presences bool=false)!SendError uses alloc sync:
+ members_by_id_many([guild_id],user_ids,nonce,presences)?
+
+/// Look up the same user IDs in each guild. The first failed write stops the batch.
+Connection.members_by_id_many(guild_ids,user_ids const []str,nonce str="",presences bool=false)!SendError uses alloc sync:
+ user_ids.len<=100 else badcommand
+ ids=_ids(user_ids)?
+ _members(guild_ids,"",ids,0,nonce,presences)?
+
+/// Request SOUNDBOARD_SOUNDS for each guild.
+Connection.soundboard(guild_ids const []str)!SendError uses alloc sync:
+ ids=_ids(guild_ids)?
+ d=json.object()
+ d.add_raw("guild_ids",ids)
+ _submit(31,d.finish())?
+
+/// Request ephemeral voice channel fields in a CHANNEL_INFO dispatch.
+Connection.channel_info(guild_id str,status bool=true,voice_start_time bool=true)!SendError uses alloc sync:
+ snowflake.valid(guild_id)&&(status||voice_start_time) else badcommand
+ fields=json.array()
+ if status: fields.add_str("status")
+ if voice_start_time: fields.add_str("voice_start_time")
+ d=json.object()
+ d.add_str("guild_id",guild_id)
+ d.add_raw("fields",fields.finish())
+ _submit(43,d.finish())?
+
+test "playing, streaming, listening, watching, custom, competing and clearing":
+ for kind in [Activity.playing,Activity.listening,Activity.watching,Activity.custom,Activity.competing]:
+  p=presence("qq \"hi\"",kind,"idle",since_ms=90,afk=true)?
+  assert(valid_presence(p))
+  assert(json.obj_get(p,"afk")=="true"&&json.obj_get(p,"since")=="90")
+  a=json.arr_get(json.obj_get(p,"activities")?,0)?
+  assert(str.parse_u64_strict(json.obj_get(a,"type")?)?==kind as uint)
+  key=if kind==Activity.custom: "state" else: "name"
+  text=json.obj_get_str(a,key)?
+  assert(text.as_str()=="qq \"hi\"")
+ p=presence("demo",Activity.streaming,url="https://twitch.tv/qq")?
+ assert(valid_presence(p)&&str.contains(p,"\"type\":1"))
+ cleared=presence()?
+ assert(json.obj_get(cleared,"activities")=="[]"&&json.obj_get(cleared,"since")=="null")
+ for malformed in ["","[]","{}","{\"status\":\"idle\",\"activities\":null,\"since\":null,\"afk\":true}","{\"status\":\"bad\",\"activities\":[],\"since\":\"x\"}"]:
+  assert(!valid_presence(malformed))
+ _=presence("demo",Activity.streaming,url="http://twitch.tv/test") !badpresence: return
+ assert(false)
+
+test "raw activities need a type, name and a valid stream URL when streaming":
+ assert(_stream_url("https://www.youtube.com/watch?v=qq"))
+ for bad in ["https://twitch.tv/","https://twitch.tv.example/qq","bad url"]:
+  assert(!_stream_url(bad))
+ for bad in ["false","{}","{\"type\":1,\"name\":\"hello\"}","{\"type\":6,\"name\":\"x\"}","{\"type\":0,\"name\":false}"]:
+  raw=str.buf_from("{\"status\":\"online\",\"afk\":false,\"since\":null,\"activities\":[")
+  raw.push(bad)
+  raw.push("]}")
+  assert(!valid_presence(raw))
+
+test "raw sends retain extension fields and enforce member limits and session boundaries":
+ queue=par.shared(sync.chan<Request>(4))
+ ack=par.shared(sync.chan<bool>(4))
+ for _..4: assert(ack.as_ref().try_send(true))
+ c=connection(queue.clone(),ack.clone(),intents.ALL)
+ p=presence()?
+ c.send(3,p)?
+ c.send(8,"{\"query\":\"\",\"limit\":0,\"guild_id\":\"42\"}")?
+ raw="{\"guild_id\":\"3\",\"fields\":[\"new_field\"]}"
+ c.send(43,raw)?
+ c.disconnect()?
+ update=queue.as_ref().try_recv()?
+ members=queue.as_ref().try_recv()?
+ assert(update.op==3&&members.guild==42)
+ req=queue.as_ref().try_recv()?
+ assert(req.op==43&&str.contains(req.wire,raw))
+ close=queue.as_ref().try_recv()?
+ assert(close.close_code==1000)
+ ack.as_ref().shutdown()
+ rejected=0
+ c.send(1,"null") !badcommand: rejected++
+ c.send(2,"{}") !badcommand: rejected++
+ c.send(8,"[]") !badcommand: rejected++
+ c.send(4,"{}") !badcommand: rejected++
+ c.send(31,"not JSON") !badcommand: rejected++
+ c.disconnect(1006) !badcommand: rejected++
+ c=connection(queue.clone(),ack.clone(),0)
+ c.send(8,"{\"guild_id\":\"1\",\"query\":\"\"}") !badcommand: rejected++
+ c.send(8,"{\"guild_id\":\"1\",\"presences\":true}") !badcommand: rejected++
+ assert(rejected==8&&queue.as_ref().len_approx()==0)
+
+test "all application send operations produce the documented Gateway wire data":
+ queue=par.shared(sync.chan<Request>(8))
+ ack=par.shared(sync.chan<bool>(8))
+ for _..8: assert(ack.as_ref().try_send(true))
+ c=connection(queue.clone(),ack.clone(),intents.ALL)
+ play=presence("quokka")?
+ c.update_presence(play)?
+ c.voice("1","2",deaf=true)?
+ c.voice("1","")?
+ c.members("3",nonce="all",presences=true)?
+ c.members("3","a",25)?
+ c.members_by_id("1",["2","3"])?
+ c.soundboard(["1","2"])?
+ c.channel_info("5")?
+ for op in [3,4,4,8,8,8,31,43]:
+  req=queue.as_ref().try_recv()?
+  assert(req.op==op&&req.wire.len<=4096)
+  pkt=codec.parse(req.wire)?
+  assert(pkt.op==op)
+  raw=pkt.data(req.wire)
+  match op:
+   3: assert(raw==play.as_str())
+   4:
+    if json.obj_get(raw,"self_deaf")=="true": assert(json.obj_get(raw,"channel_id")=="\"2\"")
+    else: assert(json.obj_get(raw,"channel_id")=="null")
+   8:
+    if req.guild!=0:
+     assert(req.guild==3&&json.obj_get(raw,"query")=="\"\""&&json.obj_get(raw,"limit")=="0")
+     assert(json.obj_get(raw,"presences")=="true"&&json.obj_get(raw,"nonce")=="\"all\"")
+    elif json.obj_get(raw,"query")!=none:
+     assert(json.obj_get(raw,"query")=="\"a\""&&json.obj_get(raw,"limit")=="25")
+    else: assert(json.obj_get(raw,"user_ids")=="[\"2\",\"3\"]")
+   31: assert(json.obj_get(raw,"guild_ids")=="[\"1\",\"2\"]")
+   43: assert(json.obj_get(raw,"fields")=="[\"status\",\"voice_start_time\"]")
+   _: assert(false)
+
+test "member batches preflight every guild and send one opcode per guild in order":
+ queue=par.shared(sync.chan<Request>(4))
+ ack=par.shared(sync.chan<bool>(4))
+ for _..4: assert(ack.as_ref().try_send(true))
+ c=connection(queue.clone(),ack.clone(),intents.ALL)
+ rejected=0
+ c.members_many(["3","0"]) !badcommand: rejected++
+ c.members_by_id_many(["7","8"],["4","bad"]) !badcommand: rejected++
+ sample=c._member_packet("3","a","",5,"",false)?
+ large=str.repeat("a",codec.MAX_OUT-sample.wire.len+1)
+ c.members_many(["3","45"],large,5) !toolarge: rejected++
+ assert(rejected==3&&queue.as_ref().len_approx()==0)
+ c.members_many(["3","45"],nonce="full")?
+ c.members_by_id_many(["7","8"],["4","6"],"list",true)?
+ for id in ["3","45","7","8"]:
+  req=queue.as_ref().try_recv()?
+  pkt=codec.parse(req.wire)?
+  data=pkt.data(req.wire)
+  assert(pkt.op==8&&json.obj_get_str(data,"guild_id")?==id)
+  if id=="3"||id=="45":
+   assert(req.guild==snowflake.parse(id)?&&json.obj_get(data,"nonce")=="\"full\"")
+  else:
+   assert(req.guild==0&&json.obj_get(data,"user_ids")=="[\"4\",\"6\"]")
+   assert(json.obj_get(data,"nonce")=="\"list\""&&json.obj_get(data,"presences")=="true")
+
+test "invalid command fields and missing intents never reach the queue":
+ queue=par.shared(sync.chan<Request>(1))
+ ack=par.shared(sync.chan<bool>(1))
+ ack.as_ref().shutdown()
+ c=connection(queue.clone(),ack.clone(),intents.STANDARD)
+ rejected=0
+ c.update_presence("{}") !badcommand: rejected++
+ c.members("1") !badcommand: rejected++
+ c.members("1","abc",presences=true) !badcommand: rejected++
+ c.members("1","a",101) !badcommand: rejected++
+ c.members("1","a",nonce="123456789012345678901234567890123") !badcommand: rejected++
+ c.members_by_id("1",["0"]) !badcommand: rejected++
+ c.voice("2","-1") !badcommand: rejected++
+ c.soundboard(["bad"]) !badcommand: rejected++
+ c.channel_info("9",false,false) !badcommand: rejected++
+ assert(queue.as_ref().len_approx()==0&&rejected==9)
+
+test "failed writes and rate limits propagate to the caller":
+ queue=par.shared(sync.chan<Request>(1))
+ ack=par.shared(sync.chan<bool>(1))
+ assert(ack.as_ref().try_send(false))
+ c=connection(queue.clone(),ack.clone(),0)
+ limited=false
+ c.voice("1","") catch {ratelimited: limited=true}?
+ assert(limited)
+ req=queue.as_ref().try_recv()?
+ assert(req.op==4)
+ ack.as_ref().shutdown()
+ c=connection(queue.clone(),ack.clone(),0)
+ closed=false
+ c.voice("1","") catch {disconnected: closed=true}?
+ assert(closed)
+ queue.as_ref().shutdown()
+ c=connection(queue.clone(),ack.clone(),0)
+ c.voice("1","") catch {disconnected: return}?
+ assert(false)
+
+_voice_write(c Connection) bool uses alloc sync:
+ c.voice("1","2") !_: return false
+ true
+
+_sound_write(c Connection) bool uses alloc sync:
+ c.soundboard(["1"]) catch {ratelimited: return true _: return false}
+ false
+
+test "concurrent senders receive only the acknowledgment for their own command":
+ queue=par.shared(sync.chan<Request>(1))
+ ack=par.shared(sync.chan<bool>(1))
+ c=connection(queue.clone(),ack.clone(),0)
+ voice=par.go(_voice_write,c.clone())?
+ sounds=par.go(_sound_write,c.clone())?
+ for _..2:
+  item=queue.as_ref().recv()?
+  assert(ack.as_ref().try_send(item.op==4))
+ assert(voice.join()&&sounds.join())

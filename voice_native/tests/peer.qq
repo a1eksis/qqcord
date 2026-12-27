@@ -1,0 +1,48 @@
+import qqcord/voice
+import std/os
+import std/json
+import voice_native/lib as native
+
+main()!voice.Error|left uses alloc io net sync:
+ user=os.argv(1)
+ port=os.argv(2)
+ m=native.media()?
+ pending=voice.join("1","33",user)?
+ server=json.object()
+ server.add_str("guild_id","1")
+ server.add_str("token","test")
+ endpoint=f"loop.discord.media:{port}"
+ server.add_str("endpoint",endpoint)
+ state=json.object()
+ state.add_str("guild_id","1")
+ state.add_str("channel_id","33")
+ state.add_str("user_id",user)
+ sid=f"session-{user}"
+ state.add_str("session_id",sid)
+ if pending.update("VOICE_SERVER_UPDATE",server.finish())?: fail badvoice
+ pending.update("VOICE_STATE_UPDATE",state.finish())? else badvoice
+ call=voice.connect(pending,&m,"ca.pem")?
+ n=0
+ ready=false
+ while true:
+  e=call.poll(5)? else continue
+  match e:
+   .ready:
+    assert(!ready&&call.selected()&&call.ready())
+    ready=true
+    call.wants(true,[42])?
+    call.send(voice.SILENCE)?
+    call.stop()?
+   .opus(packet):
+    assert(packet.opus.as_str()==voice.SILENCE)
+    n+=1
+   .speaking(info): assert(info.ssrc==info.user_id)
+   .closed(code):
+    assert(voice.can_resume(code)&&!call.ready())
+    call.resume("ca.pem")?
+   .resumed:
+    assert(ready&&call.ready()&&n==6)
+    call.send(voice.SILENCE)?
+    call.finish()?
+    puts(f"Client {user} decoded {n} DAVE packets, resumed and closed")
+    return

@@ -1,0 +1,274 @@
+/// Discord v10 Gateway session and per-connection heartbeat state.
+
+import _gateway_codec as codec
+import _gateway_send as commands
+import intents
+import snowflake
+import std/fs
+import std/json
+import std/os
+import std/rand
+import std/str
+
+/// Zero values omit optional Identify fields. url accepts Get Gateway's wss URL.
+struct Config:
+ intents,shard_id,shard_count,large_threshold uint
+ presence,url str
+ compress,zlib_stream bool
+
+/// Return the shard responsible for this guild.
+shard_for(guild_id str,count uint) uint!badid|badshard:
+ count>0 else badshard
+ (snowflake.parse(guild_id)?>>22)%count
+
+/// Minimum delay between batches at startup, using Get Gateway Bot's max_concurrency.
+start_delay_ms(shard_id,max_concurrency uint) uint!badshard:
+ max_concurrency>0&&shard_id<=0xffff_ffff else badshard
+ (shard_id/max_concurrency)*5000
+
+pkg const ENDPOINT="wss://gateway.discord.gg"
+pkg path(zlib_stream bool) str:
+ if zlib_stream: return "/?v=10&encoding=json&compress=zlib-stream"
+ "/?v=10&encoding=json"
+
+// Identify and Resume carry a bot token. Only accept Discord gateway hosts.
+pkg host(url str) str!badgateway:
+ str.starts_with(url,"wss://") else badgateway
+ h=str.strip_suffix(url[6..],"/")
+ if h=="gateway.discord.gg": return h
+ str.starts_with(h,"gateway-")&&str.ends_with(h,".discord.gg") else badgateway
+ 19<h.len<=74 else badgateway
+ for c in h[8..h.len-11]:
+  'a'<=c<='z'||str.is_digit(c)||c=='-' else badgateway
+ h
+
+type LoginError=badtoken|badgateway|badshard|badintents|badthreshold|badpresence|toolarge
+
+pkg struct Session:
+ id,resume_host Buf
+ sequence ?uint
+ limits Budget
+ identify_after uint
+ established bool
+
+pkg Session.take() Session:
+ Session{id.take(),resume_host.take(),sequence,limits,identify_after,established}
+
+pkg Session.login(token str,cfg Config) Buf!LoginError uses alloc io:
+ !(cfg.compress&&cfg.zlib_stream) else badgateway
+ token.len>0&&token.len<=codec.MAX_OUT else badtoken
+ for c in token: 33<=c<=126 else badtoken
+ d=json.object()
+ d.add_str("token",token)
+ if seq=sequence:
+  id.len>0&&resume_host.len>0 else badgateway
+  d.add_str("session_id",id)
+  d.add_u64("seq",seq)
+  return codec.wrap(6,d.finish())?
+ cfg.intents&~intents.ALL==0 else badintents
+ cfg.large_threshold==0||50<=cfg.large_threshold<=250 else badthreshold
+ cfg.shard_id<cfg.shard_count||cfg.shard_id==0 else badshard
+ d.add_u64("intents",cfg.intents)
+ props=json.object()
+ props.add_str("os",if os.is_windows(): "windows" elif fs.is_file("/usr/bin/sw_vers"): "macos" else: "linux")
+ props.add_str("browser","qqcord")
+ props.add_str("device","qqcord")
+ d.add_raw("properties",props.finish())
+ if cfg.compress: d.add_bool("compress",true)
+ if cfg.large_threshold!=0: d.add_u64("large_threshold",cfg.large_threshold)
+ if cfg.shard_count!=0:
+  shards=json.array()
+  shards.add_u64(cfg.shard_id)
+  shards.add_u64(cfg.shard_count)
+  d.add_raw("shard",shards.finish())
+ if cfg.presence!="":
+  cfg.presence.len<=codec.MAX_OUT else toolarge
+  commands.valid_presence(cfg.presence) else badpresence
+  d.add_raw("presence",cfg.presence)
+ codec.wrap(2,d.finish())?
+
+pkg Session.ready(data str)!badgateway uses alloc:
+ sid=json.obj_get_str(data,"session_id") else badgateway
+ url=json.obj_get_str(data,"resume_gateway_url") else badgateway
+ h=host(url)?
+ 0<sid.len<=256 else badgateway
+ id.clear()
+ id.push(sid)
+ resume_host.clear()
+ resume_host.push(h)
+
+pkg Session.forget():
+ id.clear()
+ resume_host.clear()
+ sequence=none
+
+pkg Session.heartbeat() Buf uses alloc:
+ d=json.object(32)
+ d.add_u64("op",1)
+ if seq=sequence: d.add_u64("d",seq) else: d.add_null("d")
+ d.into_buf()
+
+pkg enum Exit: stop resume retry restart cooldown auth shard sharding version invalid denied malformed entropy backlog ws cert transport starts workers threshold presence oversized
+
+pkg closed(code uint) Exit:
+ match code:
+  4004: Exit.auth
+  4010: Exit.shard
+  4011: Exit.sharding
+  4012: Exit.version
+  4013: Exit.invalid
+  4014: Exit.denied
+  1000|1001|4003|4007|4009: Exit.restart
+  4008: Exit.cooldown
+  _: Exit.retry
+
+pkg struct Pulse:
+ interval,due uint
+ sent,latency ?uint
+
+pkg Pulse.hello(data str,now uint,rng *rand.Rng)!badgateway:
+ raw=json.obj_get(data,"heartbeat_interval") else badgateway
+ ms=str.parse_u64_strict(raw) !_: fail badgateway
+ interval==0&&0<ms<=86_400_000 else badgateway
+ interval=ms
+ due=now+rng.below(ms)
+
+pkg Pulse.beat(now uint):
+ if sent==none: sent=now
+ due=now+interval
+
+pkg Pulse.ack(now uint):
+ if start=sent: latency=now-start
+ sent=none
+
+pkg Pulse.expired(now uint) bool:
+ start=sent else return false
+ now-start>=interval
+
+struct _Slot: until,guild,op uint
+pkg struct Budget: _ring _Slot[120],_next uint
+
+// Sliding windows include control traffic. Keep three slots free for protocol messages.
+pkg Budget.reserve(now,op uint,guild uint=0) bool:
+ if _ring[_next].until>now: return false
+ if !(op in 1,2,6)&&_ring[(_next+3)%120].until>now: return false
+ if guild!=0||op==3:
+  count=0
+  for s in _ring:
+   if guild!=0&&s.guild==guild&&s.until>now+30000: return false
+   if op==3&&s.op==3&&s.until>now+40000:
+    count++
+    if count==5: return false
+ _ring[_next]=_Slot{until=now+60000 =guild op}
+ _next=(_next+1)%120
+ true
+
+test "gateway URLs keep the token on the Discord WSS host":
+ assert(host(ENDPOINT)?=="gateway.discord.gg")
+ assert(host("wss://gateway-us-east1-b.discord.gg/")?=="gateway-us-east1-b.discord.gg")
+ for url in ["","ws://gateway.discord.gg","wss://discord.gg","wss://gateway-.discord.gg","wss://gateway.discord.gg.evil","wss://gateway-evil@host.discord.gg","wss://gateway-a.b.discord.gg/","wss://gateway.discord.gg:444/","wss://gateway.discord.gg/?token=x"]:
+  bad=false
+  _=host(url) !badgateway: bad=true
+  assert(bad)
+
+test "Identify includes chosen intents, sharding, compression and initial presence":
+ session Session
+ assert(path(false)=="/?v=10&encoding=json"&&path(true)=="/?v=10&encoding=json&compress=zlib-stream")
+ p=commands.presence("quokkas")?
+ cfg=Config{intents=513 shard_id=2 shard_count=3 large_threshold=90 compress=true presence=p}
+ login=session.login("example",cfg)?
+ packet=codec.parse(login)?
+ d=packet.data(login)
+ assert(packet.op==2&&json.obj_get(d,"token")=="\"example\"")
+ assert(json.obj_get(d,"shard")=="[2,3]"&&json.obj_get(d,"intents")=="513")
+ assert(json.obj_get(d,"compress")=="true"&&json.obj_get(d,"large_threshold")=="90")
+ assert(json.obj_get(d,"presence")==p.as_str())
+ props=json.obj_get(d,"properties")?
+ assert(json.obj_get(props,"browser")=="\"qqcord\""&&json.obj_get(props,"device")=="\"qqcord\"")
+ assert(shard_for("8388608",3)?==2&&start_delay_ms(17,8)?==10000)
+
+test "invalid Identify parameters fail before network access":
+ session Session
+ n=0
+ _=session.login("",.{}) !badtoken: n++
+ _=session.login("Bot token",.{}) !badtoken: n++
+ _=session.login("abc\ndef",.{}) !badtoken: n++
+ _=session.login("example",.{compress=true zlib_stream=true}) !badgateway: n++
+ _=session.login("example",.{shard_id=2 shard_count=2}) !badshard: n++
+ _=session.login("example",.{intents=1<<18}) !badintents: n++
+ _=session.login("example",.{large_threshold=49}) !badthreshold: n++
+ _=session.login("example",.{large_threshold=251}) !badthreshold: n++
+ _=session.login("example",.{presence="{}"}) !badpresence: n++
+ _=shard_for("1",0) !badshard: n++
+ _=start_delay_ms(1,0) !badshard: n++
+ assert(n==11)
+
+test "READY updates Resume material, sequence zero is distinct from null":
+ session Session
+ first=session.heartbeat()
+ assert(first.as_str()=="{\"op\":1,\"d\":null}")
+ session.ready("{\"session_id\":\"sid\",\"resume_gateway_url\":\"wss://gateway-west.discord.gg/\"}")?
+ session.sequence=0
+ beat=session.heartbeat()
+ assert(beat.as_str()=="{\"op\":1,\"d\":0}")
+ session.sequence=88
+ res=session.login("example",.{})?
+ assert(res.as_str()=="{\"op\":6,\"d\":{\"token\":\"example\",\"session_id\":\"sid\",\"seq\":88}}")
+ assert(session.resume_host.as_str()=="gateway-west.discord.gg")
+ session.forget()
+ assert(session.sequence==none&&session.id.len==0&&session.resume_host.len==0)
+ new=session.login("example",.{})?
+ assert(json.obj_get(new,"op")=="2")
+
+test "only verified READY events can replace Resume state":
+ s Session
+ for data in ["{}","{\"session_id\":\"ok\"}","{\"session_id\":\"\",\"resume_gateway_url\":\"wss://gateway.discord.gg\"}","{\"session_id\":\"ok\",\"resume_gateway_url\":\"wss://example.org\"}"]:
+  rejected=false
+  s.ready(data) !badgateway: rejected=true
+  assert(rejected&&s.id.len==0&&s.resume_host.len==0)
+
+test "close codes classify retries, fresh sessions and fatal configuration errors":
+ assert(closed(4004)==Exit.auth&&closed(4010)==Exit.shard&&closed(4011)==Exit.sharding)
+ assert(closed(4012)==Exit.version&&closed(4013)==Exit.invalid&&closed(4014)==Exit.denied)
+ assert(closed(4008)==Exit.cooldown)
+ for code in [1000,1001,4003,4007,4009]: assert(closed(code)==Exit.restart)
+ for code in [0,1006,4000,4001,4002,4005,4999]: assert(closed(code)==Exit.retry)
+
+test "hello jitter, requested heartbeats, ACK latency and zombie detection":
+ rng=rand.rng(42)
+ p Pulse
+ p.hello("{\"heartbeat_interval\":45000}",300,&rng)?
+ assert(300<=p.due<45300)
+ p.beat(400)
+ assert(p.due==45400&&!p.expired(45399)&&p.expired(45400))
+ p.ack(450)
+ assert(p.latency==50&&!p.expired(50000))
+ p.beat(50000)
+ p.beat(50100)
+ assert(p.expired(95000))
+ p.hello("{\"heartbeat_interval\":1000}",300,&rng) !badgateway: return
+ assert(false)
+
+test "hello requires a finite positive interval":
+ rng=rand.rng(5)
+ for raw in ["{}","{\"heartbeat_interval\":0}","{\"heartbeat_interval\":false}","{\"heartbeat_interval\":86400001}"]:
+  p Pulse
+  bad=false
+  p.hello(raw,0,&rng) !badgateway: bad=true
+  assert(bad)
+
+test "global rolling budget reserves heartbeat capacity at the boundary":
+ b Budget
+ for _..117: assert(b.reserve(1,4))
+ assert(!b.reserve(60000,4))
+ for _..3: assert(b.reserve(60000,1))
+ assert(!b.reserve(60000,1))
+ assert(b.reserve(60001,4))
+
+test "presence and full member-list budgets are independent and scoped by guild":
+ b Budget
+ for _..5: assert(b.reserve(10,3))
+ assert(!b.reserve(20009,3)&&b.reserve(20010,3))
+ assert(b.reserve(20010,8,90)&&b.reserve(20010,8,91))
+ assert(b.reserve(20010,8)&&!b.reserve(50009,8,90))
+ assert(b.reserve(50010,8,90))

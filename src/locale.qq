@@ -1,0 +1,43 @@
+/// Display labels for Discord's case-sensitive locale codes.
+name(code str) ?str:
+ match code:
+  "bg": "Bulgarian"
+  "cs": "Czech"
+  "da": "Danish"
+  "de": "German"
+  "el": "Greek"
+  "en-GB": "English (Great Britain)"
+  "en-US": "English (United States)"
+  "es-419": "Spanish (LATAM)"
+  "es-ES": "Spanish (Spain)"
+  "fi": "Finnish"
+  "fr": "French"
+  "hi": "Hindi"
+  "hr": "Croatian"
+  "hu": "Hungarian"
+  "id": "Indonesian"
+  "it": "Italian"
+  "ja": "Japanese"
+  "ko": "Korean"
+  "lt": "Lithuanian"
+  "nl": "Dutch"
+  "no": "Norwegian"
+  "pl": "Polish"
+  "pt-BR": "Portuguese (Brazil)"
+  "ro": "Romanian"
+  "ru": "Russian"
+  "sv-SE": "Swedish"
+  "th": "Thai"
+  "tr": "Turkish"
+  "uk": "Ukrainian"
+  "vi": "Vietnamese"
+  "zh-CN": "Chinese (China)"
+  "zh-TW": "Chinese (Taiwan)"
+  _: none
+
+test "Discord locales keep regional distinctions and reject unknown codes":
+ for code in ["bg","cs","da","de","el","en-GB","en-US","es-419","es-ES","fi","fr","hi","hr","hu","id","it","ja","ko","lt","nl","no","pl","pt-BR","ro","ru","sv-SE","th","tr","uk","vi","zh-CN","zh-TW"]:
+  assert(name(code)!=none)
+ assert(name("es-419")=="Spanish (LATAM)"&&name("es-ES")=="Spanish (Spain)")
+ assert(name("id")=="Indonesian"&&name("zh-TW")=="Chinese (Taiwan)")
+ assert(name("en-us")==none&&name("en")==none&&name("")==none)

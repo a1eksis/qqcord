@@ -1,0 +1,71 @@
+/// A bound REST endpoint. The pattern never contains tokens or user input.
+import snowflake
+import std/str
+import std/url
+
+enum Auth: bot bearer either anonymous
+
+struct Route:
+ method,pattern str
+ auth Auth
+ bucket str
+ _args str[4]
+
+pkg bind(method,pattern str,auth Auth,a str="",b str="",c str="",d str="") Route:
+ .{=method pattern auth _args=[a,b,c,d]}
+
+_valid(name,value str) bool:
+ match name:
+  "{answer_id}": return snowflake.valid(value)&&(value.len==1||value=="10")
+  "{code}"|"{instance_id}"|"{emoji_name}"|"{interaction_token}"|"{webhook_token}"|"{provider_type}"|"{provider_issued_user_id}":
+   return value!=""&&value!="."&&value!=".."&&str.is_utf8(value)
+  _: return snowflake.valid(value)
+
+/// Return a relative URL. Arguments are decoded strings, including reaction emoji.
+Route.path(query str="") Buf!badpath uses alloc:
+ pattern.len>1&&pattern[0]=='/' else badpath
+ out=str.buf_with_cap(pattern.len+query.len+32)
+ i=0
+ for part in str.split_by(pattern[1..],'/'):
+  part.len>0 else badpath
+  out.push_byte('/')
+  if part[0]=='{':
+   i<_args.len&&_valid(part,_args[i]) else badpath
+   url.encode_into(_args[i],&out)
+   i++
+  else: out.push(part)
+ if query!="":
+  query[0]!='?'&&!str.contains(query,"#") else badpath
+  out.push_byte('?')
+  out.push(query)
+  target=f"https://discord.com{out}"
+  _=url.parse(target) !badurl: fail badpath
+ out
+
+/// Discord partitions rate limits by top-level resource.
+pkg Route.major() str:
+ if str.starts_with(pattern,"/channels/{channel_id}")||str.starts_with(pattern,"/guilds/{guild_id}")||str.starts_with(pattern,"/webhooks/{webhook_id}"): return _args[0]
+ ""
+
+test "reject malformed segments and raw query delimiters":
+ for bad in ["","..",".","\xff"]:
+  r=bind("GET","/invites/{code}",Auth.anonymous,bad)
+  caught=false
+  _=r.path() !badpath: caught=true
+  assert(caught)
+ r=bind("GET","/channels/{channel_id}",Auth.bot,"1")
+ for bad in ["?page=2","x#fragment","unescaped space","%fo","x\r\nbad: 1"]:
+  caught=false
+  _=r.path(bad) !badpath: caught=true
+  assert(caught)
+ p=r.path("after=0&limit=2")?
+ assert(p.as_str()=="/channels/1?after=0&limit=2")
+ assert(r.major()=="1")
+
+test "only opaque parameters accept non-ID bytes":
+ assert(!_valid("{answer_id}","11")&&_valid("{answer_id}","10"))
+ assert(!_valid("{message_id}","a/b"))
+ r=bind("PUT","/reactions/{emoji_name}/@me",Auth.bot,"猫:1/?%")
+ path=r.path()?
+ assert(path.as_str()=="/reactions/%E7%8C%AB%3A1%2F%3F%25/@me")
+ assert(r.major()=="")

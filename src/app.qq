@@ -1,0 +1,231 @@
+/// Host the same interaction handler on the Gateway or a signed HTTP listener.
+import std/io
+import std/json
+import std/os
+import std/owned_set
+import std/str
+import _wire as wire
+import commands
+import gateway
+import interactions
+import oauth2
+import rest
+import route: Route
+import routes
+import server
+import state
+import shards
+import snowflake
+
+type Error=shards.Error|config|usage|badinteraction|badcallback|badcommand|badkey|badoauth|api
+
+_send<T>(client *T,r Route,body str="") Buf!rest.Error|api uses alloc io net sync:
+ resp=client.request(r,body)?
+ rest.check(&resp) !api:
+  io.eprintln(f"{r.method} {r.pattern} returned HTTP {resp.status}, Discord code {rest.code(&resp)??0}")
+  fail api
+ resp.into_body()
+
+/// Call once per INTERACTION_CREATE. A handler that already acknowledged via REST returns an empty buffer.
+dispatch<T>(client *T,raw str,handle fn(interactions.Interaction) Buf)!rest.Error|badinteraction|badcallback|api uses alloc io net sync:
+ x=interactions.parse(raw)?
+ kind=x.kind
+ kind!=interactions.PING else badinteraction
+ id=str.buf_from(x.id)
+ token=str.buf_from(x.token)
+ reply=handle(x)
+ if reply.len==0: return
+ interactions.valid_response(kind,reply) else badcallback
+ _=_send(client,routes.create_interaction_response(id,token),reply)?
+
+struct _Target: name Buf,body str
+
+// Decide every write before registering the first command. Names can overlap across types.
+_plan(definitions const []str,selected str="",guild bool=false) Vec<_Target>!badcommand uses alloc:
+ seen=owned_set.new()
+ limits=[0,100,15,15,1]
+ counts uint[5]
+ targets Vec<_Target>
+ for body in definitions:
+  command=commands.validate(body)?
+  if selected!=""&&command.name.as_str()!=selected: continue
+  !guild||!command.global_only else badcommand
+  tag=f"{command.kind}/{command.name}"
+  seen.add(tag) else badcommand
+  counts[command.kind]++
+  counts[command.kind]<=limits[command.kind] else badcommand
+  targets.push(.{command.name.take(),body})
+ selected==""||targets.len==1 else badcommand
+ targets
+
+_register<T>(client *T,id,guild str,targets const []_Target)!Error uses alloc io net sync:
+ targets.len>0 else badcommand
+ r=if guild=="": routes.create_application_command(id) else: routes.create_guild_application_command(id,guild)
+ for i..targets.len:
+  target=&targets[i]
+  _=_send(client,r,target.body)?
+  puts(f"Registered {target.name}")
+
+struct _Config:
+ token,app_id,guild,key,host,port str
+
+_Config._verify(raw str) str!config uses alloc:
+ id=wire.field(raw) else config
+ app_id==""||app_id==id else config
+ if key!="":
+  actual=json.obj_get_str(raw,"verify_key") else config
+  str.eq_ignore_ascii(key,actual) else config
+ id
+
+_invite(id,guild str)!badoauth uses io alloc:
+ link=oauth2.invite(id,["bot","applications.commands"],permissions=0,guild_id=guild)?
+ puts(link)
+
+struct _Worker<T>:
+ client T
+ callback fn(interactions.Interaction) Buf
+
+_Worker<T>.handle(_cache *state.Cache,_conn gateway.Connection,event gateway.Event) bool uses alloc io net sync:
+ if event.name()=="READY": puts("Ready for interactions")
+ if event.name()=="INTERACTION_CREATE":
+  dispatch(&client,event.data(),callback) !_: io.eprintln("Could not acknowledge an interaction")
+ true
+
+_Config._admin<T>(client *T,mode str,targets const []_Target)!Error uses alloc io net sync:
+ data=_send(client,routes.get_my_application())?
+ id=_verify(data)?
+ if mode=="register": return _register(client,id,guild,targets)?
+ if mode=="invite": return _invite(id,guild)?
+ info=_send(client,routes.get_bot_gateway())?
+ count=wire.number(info,"shards") else config
+ if guild!="": _=_send(client,routes.get_guild(guild))?
+ endpoint=if guild=="": routes.list_application_commands(id) else: routes.list_guild_application_commands(id,guild)
+ registered=_send(client,endpoint)?
+ n=json.arr_len(registered) else api
+ transport=if (json.obj_get(data,"interactions_endpoint_url")??"null") in "null","\"\"": "gateway" else: "http"
+ report=json.object()
+ report.add_str("application_id",id)
+ report.add_str("interactions",transport)
+ report.add_u64("shards",count)
+ report.add_str("scope",if guild=="": "global" else: "guild")
+ report.add_u64("registered",n)
+ report.add_u64("definitions",targets.len)
+ puts(report.finish())
+
+_Config._start(mode str,handle fn(interactions.Interaction) Buf,targets const []_Target)!Error uses alloc io net sync:
+ match mode:
+  "http":
+   number=str.parse_u64_strict(port) !_: fail config
+   1<=number<=65535 else config
+   listener=server.listen(key,number,handle,host=host)?
+   puts(f"Listening on {host}:{number}/interactions")
+   while true: listener.accept()?
+  "gateway":
+   token!="" else badtoken
+   client=rest.anonymous()
+   client.retries=0
+   client.timeout_ms=2500
+   client.max_wait_ms=0
+   shards.run<_Worker<rest.Client>>(token,.{},|_,_|_Worker<rest.Client>{client.fork(),handle})?
+  "invite"|"check"|"register":
+   guild==""||snowflake.valid(guild) else config
+   if mode=="invite"&&app_id!="": return _invite(app_id,guild)?
+   client=rest.bot(token)?
+   _admin(&client,mode,targets)?
+  _:
+   io.eprintln("Usage: bot [gateway | http | check | invite | register [--global] [name]]")
+   mode in "help","--help","-h" else usage
+
+/// Default to the Gateway. Registration always needs a guild or explicit --global.
+run(handle fn(interactions.Interaction) Buf,definitions const []str)!Error uses alloc io net sync:
+ mode=os.arg_at(1)??"gateway"
+ global=mode=="register"&&os.arg_at(2)=="--global"
+ first=if global: 3 else: 2
+ os.argc()<=first+(if mode=="register": 1 else: 0) else usage
+ selected=if mode=="register": os.arg_at(first)??"" else: ""
+ if mode=="register"&&os.argc()>first: selected!="" else usage
+ targets=_plan(definitions,selected,mode=="register"&&!global)?
+ guild=if global: "" else: os.env_or("DISCORD_GUILD_ID","")
+ if mode=="register"&&!global&&guild=="":
+  io.eprintln("Set DISCORD_GUILD_ID to register in a guild or pass --global.")
+  fail config
+ cfg=_Config{os.env_or("DISCORD_TOKEN",""),os.env_or("DISCORD_APPLICATION_ID",""),guild,os.env_or("DISCORD_PUBLIC_KEY",""),os.env_or("QQCORD_HOST","127.0.0.1"),os.env_or("PORT","8080")}
+ cfg._start(mode,handle,targets[..])?
+
+import std/http
+
+struct _API:
+ writes,global,callbacks uint
+
+_API.request(r Route,body str) http.Resp!badhttp|limit uses alloc:
+ path=r.path() !_: fail badhttp
+ response="{}"
+ match path.as_str():
+  "/applications/@me": response="{\"id\":\"7\",\"verify_key\":\"1234\"}"
+  "/gateway/bot": response="{\"shards\":1}"
+  "/guilds/5": response="{\"id\":\"5\"}"
+  "/applications/7/commands"|"/applications/7/guilds/5/commands":
+   if r.method=="GET": response="[]"
+   else:
+    assert(r.method=="POST"&&json.obj_get(body,"name")=="\"ping\"")
+    writes++
+    if path.as_str()=="/applications/7/commands": global++
+  "/interactions/1/token/callback":
+   assert(r.method=="POST"&&interactions.valid_response(interactions.COMMAND,body))
+   callbacks++
+  _: fail badhttp
+ http.parse_resp_buf(f"HTTP/1.1 200 OK\r\nContent-Length: {response.len}\r\n\r\n{response}",4096)?
+
+_response(x interactions.Interaction) Buf uses alloc: interactions.reply(x.name,ephemeral=true)
+
+test "register touches one selected name and never bulk overwrites":
+ api=_API{}
+ ping=commands.slash("ping","ping")?
+ echo=commands.slash("echo","echo")?
+ cfg=_Config{app_id="7" guild="5" key="1234"}
+ plan=_plan([ping.as_str(),echo.as_str()],"ping",true)?
+ cfg._admin(&api,"check",plan[..])?
+ cfg._admin(&api,"invite",plan[..])?
+ assert(api.writes==0)
+ cfg._admin(&api,"register",plan[..])?
+ cfg.guild=""
+ cfg._admin(&api,"register",plan[..])?
+ assert(api.writes==2&&api.global==1)
+ cfg.app_id="8"
+ cfg._admin(&api,"register",plan[..]) catch {config: return}?
+ assert(false)
+
+test "duplicate bindings fail before configuration and wrong input fails before opening sockets":
+ ping=commands.slash("ping","ping")?
+ plan=_plan([ping.as_str()])?
+ menu="{\"name\":\"ping\",\"type\":2}"
+ entry="{\"name\":\"play\",\"type\":4,\"description\":\"Start\",\"handler\":1}"
+ second="{\"name\":\"launch\",\"type\":4,\"description\":\"Start\",\"handler\":1}"
+ both=_plan([ping.as_str(),menu])?
+ local=_plan([ping.as_str(),entry],"ping",true)?
+ assert(both.len==2&&local.len==1)
+ fails=0
+ _=_plan([ping.as_str(),menu],"ping") !badcommand: fails++
+ _=_plan([ping.as_str(),entry],guild=true) !badcommand: fails++
+ _=_plan([entry,second]) !badcommand: fails++
+ _=_plan([ping.as_str()],"absent") !badcommand: fails++
+ assert(fails==4)
+ cfg=_Config{port="0"}
+ cfg._start("http",_response,plan[..]) catch {config: {}}?
+ run(_response,[ping.as_str(),ping.as_str()]) catch {badcommand: return}?
+ assert(false)
+
+import std/par
+import std/sync
+import _gateway_send as sender
+
+test "a shard acknowledges commands, ignoring unrelated events and rejecting pings":
+ conn=sender.connection(par.shared(sync.chan<sender.Request>(1)),par.shared(sync.chan<bool>(1)),0)
+ worker=_Worker<_API>{_API{},_response}
+ cache=state.cache()
+ unrelated=gateway.parse("{\"t\":\"GUILD_CREATE\",\"s\":1,\"op\":0,\"d\":{}}")?
+ assert(worker.handle(&cache,conn.clone(),unrelated)&&worker.client.callbacks==0)
+ command=gateway.parse("{\"t\":\"INTERACTION_CREATE\",\"s\":2,\"op\":0,\"d\":{\"type\":2,\"id\":\"1\",\"application_id\":\"7\",\"token\":\"token\",\"data\":{\"name\":\"ping\"}}}")?
+ assert(worker.handle(&cache,conn.clone(),command)&&worker.client.callbacks==1)
+ dispatch(&worker.client,"{\"type\":1}",_response) catch {badinteraction: return}?
+ assert(false)

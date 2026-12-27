@@ -1,0 +1,336 @@
+/// Discord installation links, authorization codes and form-encoded token requests.
+import std/crypto
+import std/encoding
+import std/http
+import std/owned_set
+import std/rand
+import std/str
+import std/url
+import rest
+import routes
+import snowflake
+pub import interactions: GUILD_INSTALL,USER_INSTALL
+
+const ISSUER="https://discord.com"
+const _AUTHORIZE="https://discord.com/oauth2/authorize"
+const _FORM="application/x-www-form-urlencoded"
+
+/// Generate 32 OS-random bytes as unpadded base64url. Use separate calls for state and PKCE.
+nonce() Buf!rand uses io alloc:
+ raw byte[32]
+ defer crypto.ct_zero_slice(raw[..])
+ rand.fill_random(raw[..])?
+ encoding.b64url_encode(raw[..] as str)
+
+_verifier(value str) bool:
+ if !(43<=value.len<=128): return false
+ for c in value:
+  if !str.is_alnum(c)&&!(c in '-','.','~'): return false
+ true
+
+/// RFC 7636 S256 code challenge. Keep the original verifier private until the exchange.
+challenge(verifier str) Buf!badoauth uses alloc:
+ _verifier(verifier) else badoauth
+ hash=crypto.sha256_bytes(verifier)
+ encoding.b64url_encode(hash[..] as str)
+
+_scopes(scopes const []str,install_only bool=false,pkce bool=false,user_install bool=false) Buf!badoauth uses alloc:
+ scopes.len>0 else badoauth
+ seen=owned_set.new()
+ for scope in scopes:
+  scope!=""&&seen.add(scope) else badoauth
+  for c in scope: str.is_alnum(c)||c in '.','-',':' else badoauth
+  if install_only: scope in "bot","applications.commands" else badoauth
+  if user_install: scope!="bot" else badoauth
+  if pkce: scope!="role_connections.write" else badoauth
+ str.join(scopes," ")
+
+_link(client_id str,scopes ?const []str,permissions ?uint,guild_id str,disable_guild_select bool,integration_type ?uint,install_only,pkce bool) Buf!badoauth uses alloc:
+ snowflake.valid(client_id) else badoauth
+ if kind=integration_type:
+  kind in GUILD_INSTALL,USER_INSTALL&&scopes!=none else badoauth
+  if kind==USER_INSTALL: guild_id==""&&permissions==none else badoauth
+ if disable_guild_select: guild_id!="" else badoauth
+ if guild_id!="": snowflake.valid(guild_id) else badoauth
+ link=str.buf_from(_AUTHORIZE)
+ q=url.query(&link)
+ q.add("client_id",client_id)
+ if selected=scopes:
+  names=_scopes(selected,install_only,pkce,integration_type==USER_INSTALL)?
+  q.add("scope",names)
+ if mask=permissions: q.add_u64("permissions",mask)
+ if guild_id!="": q.add("guild_id",guild_id)
+ if disable_guild_select: q.add_bool("disable_guild_select",true)
+ if kind=integration_type: q.add_u64("integration_type",kind)
+ link
+
+/// Use the Developer Portal defaults when scopes is absent. Additional scopes require authorize().
+invite(client_id str,scopes ?const []str=none,permissions ?uint=none,guild_id str="",disable_guild_select bool=false,integration_type ?uint=none) Buf!badoauth uses alloc:
+ _link(client_id,scopes,permissions,guild_id,disable_guild_select,integration_type,true,false)?
+
+_redirect(client_id,redirect_uri str,pkce bool) bool uses alloc:
+ if str.starts_with(redirect_uri,"discord-"):
+  return pkce&&redirect_uri==f"discord-{client_id}:/authorize/callback"
+ if str.contains(redirect_uri,"#"): return false
+ parsed=url.parse(redirect_uri) !badurl: return false
+ parsed.scheme=="https"||parsed.host in "127.0.0.1","::1","localhost"
+
+/// Authorization code flow. Pass a fresh state and a distinct verifier for S256 PKCE.
+authorize(client_id,redirect_uri,state str,scopes const []str,verifier str="",prompt str="",permissions ?uint=none,guild_id str="",disable_guild_select bool=false,integration_type ?uint=none) Buf!badoauth uses alloc:
+ state!=""&&state!=verifier&&prompt in "","consent","none" else badoauth
+ _redirect(client_id,redirect_uri,verifier!="") else badoauth
+ link=_link(client_id,scopes,permissions,guild_id,disable_guild_select,integration_type,false,verifier!="")?
+ q=url.query(&link)
+ q.add("response_type","code")
+ q.add("redirect_uri",redirect_uri)
+ q.add("state",state)
+ if prompt!="": q.add("prompt",prompt)
+ if verifier!="":
+  proof=challenge(verifier)?
+  q.add("code_challenge",proof)
+  q.add("code_challenge_method","S256")
+ link
+
+_decode(raw str) Buf!badcallback uses alloc:
+ escaped=str.replace_all(raw,"+"," ")
+ url.decode(escaped) !badurl: fail badcallback
+
+/// Check the raw callback query against one saved state and Discord's issuer. Consume the state in your session store.
+callback(query,expected_state str) Buf!badcallback|denied uses alloc:
+ expected_state!=""&&!str.contains(query,"#") else badcallback
+ seen=owned_set.new()
+ code=str.buf_new()
+ for field in str.split_by(str.strip_prefix(query,"?"),'&'):
+  pair=str.split_once(field,"=") ??(field,"")
+  key=_decode(pair.0)?
+  name=key.as_str()
+  if !(name in "iss","state","code","error"): continue
+  seen.add(name) else badcallback
+  value=_decode(pair.1)?
+  value.len>0 else badcallback
+  if name=="iss": value==ISSUER else badcallback
+  elif name=="state": crypto.ct_eq_str(value,expected_state) else badcallback
+  elif name=="code": code=value
+ seen.has("iss")&&seen.has("state") else badcallback
+ if seen.has("error"):
+  code.len==0 else badcallback
+  fail denied
+ code.len>0 else badcallback
+ code
+
+/// A sensitive form bound to the Discord token or revocation route.
+struct Request: _body Buf,_revoke bool
+
+Request.close() uses alloc:
+ crypto.ct_zero_slice(_body[..])
+ _body.close()
+
+/// Send with rest.anonymous(). The response retains Discord's status and body.
+Request.send<T>(client *T) http.Resp!rest.Error|badoauth uses alloc io net sync:
+ _body.len>0 else badoauth
+ endpoint=if _revoke: routes.oauth_revoke() else: routes.oauth_token()
+ client.raw(endpoint,_body,_FORM)?
+
+// Form values encode spaces as +, preserve * and escape ~. Keys are fixed field names.
+const _HEX="0123456789ABCDEF"
+
+Request._add(key,value str) uses alloc:
+ if _body.len>0: _body.push_byte('&')
+ _body.push(key)
+ _body.push_byte('=')
+ for c in value:
+  if str.is_alnum(c)||c in '-','.','*': _body.push_byte(c)
+  elif c==' ': _body.push_byte('+')
+  else:
+   _body.push_byte('%')
+   _body.push_byte(_HEX[c>>4])
+   _body.push_byte(_HEX[c&15])
+
+_form(client_id,client_secret str,revoking bool=false) Request!badoauth uses alloc:
+ snowflake.valid(client_id) else badoauth
+ form=Request{_revoke=revoking}
+ form._add("client_id",client_id)
+ if client_secret!="": form._add("client_secret",client_secret)
+ form
+
+/// Exchange an authorization code. Supply the original verifier whenever the link used PKCE.
+exchange(client_id,code,redirect_uri str,verifier str="",client_secret str="") Request!badoauth uses alloc:
+ code!=""&&_redirect(client_id,redirect_uri,verifier!="") else badoauth
+ if verifier!="": _verifier(verifier) else badoauth
+ else: client_secret!="" else badoauth
+ form=_form(client_id,client_secret)?
+ form._add("grant_type","authorization_code")
+ form._add("code",code)
+ form._add("redirect_uri",redirect_uri)
+ if verifier!="": form._add("code_verifier",verifier)
+ form
+
+/// Only applications configured as public clients can refresh without their secret.
+refresh(client_id,refresh_token str,client_secret str="") Request!badoauth uses alloc:
+ refresh_token!="" else badoauth
+ form=_form(client_id,client_secret)?
+ form._add("grant_type","refresh_token")
+ form._add("refresh_token",refresh_token)
+ form
+
+/// Request an application bearer token with optional scopes.
+client_credentials(client_id,client_secret str,scopes ?const []str=none) Request!badoauth uses alloc:
+ client_secret!="" else badoauth
+ form=_form(client_id,client_secret)?
+ form._add("grant_type","client_credentials")
+ if selected=scopes:
+  names=_scopes(selected)?
+  form._add("scope",names)
+ form
+
+/// Sending this request revokes all access and refresh tokens associated with the authorization.
+revoke(client_id,token str,client_secret str="",token_type_hint str="") Request!badoauth uses alloc:
+ token!=""&&token_type_hint in "","access_token","refresh_token" else badoauth
+ form=_form(client_id,client_secret,revoking=true)?
+ form._add("token",token)
+ if token_type_hint!="": form._add("token_type_hint",token_type_hint)
+ form
+
+// RFC 7636 Appendix B is independent of the verifier generator.
+const _VERIFIER="dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+const _CHALLENGE="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+const _REDIRECT="https://app.example/callback"
+
+test "state and RFC 7636 S256 verifier":
+ a=nonce()?
+ b=nonce()?
+ assert(a.len==43&&b.len==43&&a!=b)
+ raw=encoding.b64url_decode(a)?
+ assert(raw.len==32&&_verifier(b))
+ assert(challenge(_VERIFIER)?==_CHALLENGE)
+ valid=str.repeat(".-_~",32)
+ assert(_verifier(valid))
+ assert(!_verifier(valid.as_str()[..42]))
+ valid.push("a")
+ assert(!_verifier(valid))
+ for c in [" ","+","/","=","\n","é"]:
+  invalid=f"{_VERIFIER}{c}"
+  _=challenge(invalid) !badoauth: continue
+  assert(false)
+
+test "portal defaults, guild permissions and user installations":
+ assert(invite("42")?=="https://discord.com/oauth2/authorize?client_id=42")
+ guild=invite("42",["bot","applications.commands"],permissions=0xffff_ffff_ffff_ffff,guild_id="55",disable_guild_select=true,integration_type=GUILD_INSTALL)?
+ assert(guild=="https://discord.com/oauth2/authorize?client_id=42&scope=bot%20applications.commands&permissions=18446744073709551615&guild_id=55&disable_guild_select=true&integration_type=0")
+ user=invite("42",["applications.commands"],integration_type=USER_INSTALL)?
+ assert(user=="https://discord.com/oauth2/authorize?client_id=42&scope=applications.commands&integration_type=1")
+ zero=invite("42",["bot"],permissions=0)?
+ assert(str.ends_with(zero,"&permissions=0"))
+
+test "invalid scopes, guild selection and incompatible user installs":
+ for bad in ["","0","123&guild_id=2"]:
+  _=invite(bad) !badoauth: continue
+  assert(false)
+ for bad in ["","identify","webhook.incoming","bot guilds","bot&state=x"]:
+  _=invite("1",[bad]) !badoauth: continue
+  assert(false)
+ for which..7:
+  failed=false
+  match which:
+   0: _=invite("1",["bot","bot"]) !badoauth: failed=true
+   1: _=invite("1",["bot"],integration_type=USER_INSTALL) !badoauth: failed=true
+   2: _=invite("1",["bot"],disable_guild_select=true) !badoauth: failed=true
+   3: _=invite("1",["bot"],guild_id="0") !badoauth: failed=true
+   4: _=invite("1",["bot"],integration_type=2) !badoauth: failed=true
+   5: _=invite("1",["applications.commands"],permissions=1,integration_type=USER_INSTALL) !badoauth: failed=true
+   _: _=invite("1",integration_type=GUILD_INSTALL) !badoauth: failed=true
+  assert(failed)
+
+test "advanced bot and webhook authorization only expose the PKCE challenge":
+ uri="https://app.example/callback?next=%2F&x=1"
+ link=authorize("42",uri,"a+b&c",["bot","identify"],verifier=_VERIFIER,prompt="consent",permissions=2048,guild_id="55")?
+ assert(str.contains(link,"?client_id=42&scope=bot%20identify&permissions=2048&guild_id=55&response_type=code"))
+ assert(str.contains(link,"redirect_uri=https%3A%2F%2Fapp.example%2Fcallback%3Fnext%3D%252F%26x%3D1&state=a%2Bb%26c&prompt=consent"))
+ assert(str.ends_with(link,f"&code_challenge={_CHALLENGE}&code_challenge_method=S256"))
+ assert(!str.contains(link,_VERIFIER)&&!str.contains(link,"client_secret"))
+ hook=authorize("42",_REDIRECT,"state",["webhook.incoming"],prompt="none")?
+ assert(str.contains(hook,"scope=webhook.incoming")&&!str.contains(hook,"code_challenge"))
+ private=authorize("42",_REDIRECT,"state",["role_connections.write"])?
+ assert(str.contains(private,"scope=role_connections.write"))
+ _=authorize("42",_REDIRECT,"state",["role_connections.write"],verifier=_VERIFIER) !badoauth: return
+ assert(false)
+
+test "redirect and state checks apply before creating an authorization URL":
+ for ok in [_REDIRECT,"http://127.0.0.1:8080/","http://[::1]/","http://localhost:3000","discord-42:/authorize/callback"]:
+  assert(_redirect("42",ok,true))
+ for bad in ["","/callback","http://example.org/cb","https://app.example/#x","https://bad host/","discord-4:/authorize/callback"]:
+  _=authorize("42",bad,"state",["identify"],verifier=_VERIFIER) !badoauth: continue
+  assert(false)
+ assert(!_redirect("42","discord-42:/authorize/callback",false))
+ for state in ["",_VERIFIER]:
+  _=authorize("42",_REDIRECT,state,["identify"],verifier=_VERIFIER) !badoauth: continue
+  assert(false)
+ _=authorize("42",_REDIRECT,"state",["identify"],prompt="invalid") !badoauth: return
+ assert(false)
+
+test "callback verifies issuer and state before returning a code or denial":
+ query="?local-flag&code=a%2Bb%26c&state=s+t%2B&iss=https%3A%2F%2Fdiscord.com&guild_id=7"
+ assert(callback(query,"s t+")?=="a+b&c")
+ for bad in ["","code=x","state=a&code=x","state=a&iss=https://discord.com","state=b&code=x&iss=https://discord.com","state=a&code=x&iss=https://example.com","state=a&code=&iss=https://discord.com","state=a&code=x&error=no&iss=https://discord.com","state=a&code=x&iss=https://discord.com#x","state=a&code=x&iss=https://discord.com&%73tate=a","state=a&code=x&iss=https://discord.com&code=x","state=a&code=%ZZ&iss=https://discord.com"]:
+  _=callback(bad,"a") catch {badcallback: continue}?
+  assert(false)
+ _=callback("state=a&error=access_denied&iss=https://discord.com","a") catch {denied: return}?
+ assert(false)
+
+import route: Route,Auth
+
+struct _Transport: path str,calls uint
+
+_Transport.raw(endpoint Route,body,content_type str) http.Resp!badhttp|limit uses alloc:
+ assert(endpoint.auth==Auth.anonymous&&endpoint.method=="POST"&&endpoint.pattern==path)
+ assert(content_type=="application/x-www-form-urlencoded"&&str.starts_with(body,"client_id=42&"))
+ calls++
+ http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),1024)?
+
+test "exchange accepts PKCE and confidential clients without exposing credentials in a URL":
+ mock=_Transport{path="/oauth2/token"}
+ request=exchange("42","a&b=+% ",_REDIRECT,verifier=_VERIFIER)?
+ assert(request._body==f"client_id=42&grant_type=authorization_code&code=a%26b%3D%2B%25+&redirect_uri=https%3A%2F%2Fapp.example%2Fcallback&code_verifier={_VERIFIER}")
+ response=request.send(&mock)?
+ assert(response.status==200&&response.body()=="{}"&&mock.calls==1)
+ secret=exchange("42","example",_REDIRECT,client_secret="x+/=*~é._-")?
+ assert(str.contains(secret._body,"client_secret=x%2B%2F%3D*%7E%C3%A9._-&")&&!str.contains(secret._body,"code_verifier"))
+ both=exchange("42","example",_REDIRECT,verifier=_VERIFIER,client_secret="example")?
+ assert(str.contains(both._body,"code_verifier=")&&str.contains(both._body,"client_secret="))
+
+test "refresh, application credentials and revocation send form bodies to the right routes":
+ mock=_Transport{path="/oauth2/token"}
+ public=refresh("42","rt&=+")?
+ assert(public._body=="client_id=42&grant_type=refresh_token&refresh_token=rt%26%3D%2B")
+ _=public.send(&mock)?
+ private=refresh("42","rt",client_secret="example")?
+ assert(private._body=="client_id=42&client_secret=example&grant_type=refresh_token&refresh_token=rt")
+ app=client_credentials("42","example",["identify","applications.commands.update"])?
+ assert(app._body=="client_id=42&client_secret=example&grant_type=client_credentials&scope=identify+applications.commands.update")
+ _=app.send(&mock)?
+ basic=client_credentials("42","example")?
+ assert(str.ends_with(basic._body,"&grant_type=client_credentials"))
+ mock.path="/oauth2/token/revoke"
+ end=revoke("42","a+b",client_secret="example",token_type_hint="refresh_token")?
+ assert(end._body=="client_id=42&client_secret=example&token=a%2Bb&token_type_hint=refresh_token")
+ _=end.send(&mock)?
+ plain=revoke("42","token")?
+ assert(plain._body=="client_id=42&token=token"&&mock.calls==3)
+
+test "invalid grants fail locally, including an empty request on a real client":
+ for which..8:
+  failed=false
+  match which:
+   0: _=exchange("42","code",_REDIRECT) !badoauth: failed=true
+   1: _=exchange("42","code",_REDIRECT,verifier="bad") !badoauth: failed=true
+   2: _=exchange("42","",_REDIRECT,client_secret="example") !badoauth: failed=true
+   3: _=refresh("42","") !badoauth: failed=true
+   4: _=refresh("0","rt") !badoauth: failed=true
+   5: _=client_credentials("42","") !badoauth: failed=true
+   6: _=revoke("42","") !badoauth: failed=true
+   _: _=revoke("42","a",token_type_hint="bearer") !badoauth: failed=true
+  assert(failed)
+ client=rest.anonymous()
+ empty=Request{}
+ _=empty.send(&client) catch {badoauth: return}?
+ assert(false)

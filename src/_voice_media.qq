@@ -1,0 +1,274 @@
+/// UDP negotiation, DAVE transitions and Opus transport for Voice Gateway v8.
+
+import std/bytes
+import std/_tls_x509: is_ip_host
+import std/json
+import std/map
+import std/str
+import std/ws
+import _voice_join: envelope,field,id,number
+import _voice_rtp as rtp
+
+type Error=badvoice|notready|dave|rekey|net|badcert|rand|badws|timeout
+
+/// Audio payloads are complete, owned 48 kHz Opus packets.
+struct Packet: user_id,ssrc,sequence,timestamp uint,opus Buf
+struct Speaker: user_id,ssrc,speaking uint
+enum Event: ready,resumed,speaking(Speaker),opus(Packet),closed(uint)
+
+pkg signal<S>(socket *S,op uint,data str)!Error:
+ msg=envelope(op,data)
+ socket.send(ws.OP_TEXT,msg)?
+
+pkg struct Stream<M>:
+ media *M
+ channel,user,ssrc uint
+ stage,selected,ready bool
+ _mode str
+ _dave bool
+ _speaking uint
+ _cipher rtp.Cipher
+ _sources,_users map.U64Map
+ _keepalive,_counter uint
+
+pkg new_stream<M>(media *M,user,channel uint,stage bool=false) Stream<M>:
+ .{=media =user =channel =stage _sources=map.u64_new() _users=map.u64_new()}
+
+_discovery(data str,ssrc uint) (str,uint)!badvoice:
+ data.len==74&&bytes.read_u16_be(data,0)==2&&bytes.read_u16_be(data,2)==70 else badvoice
+ bytes.read_u32_be(data,4)==ssrc else badvoice
+ end=str.index_of_byte(data[8..72],0) else badvoice
+ ip=data[8..8+end]
+ port=bytes.read_u16_be(data,72)
+ is_ip_host(ip)&&port>0 else badvoice
+ (ip,port)
+
+Stream<M>._select<S>(socket *S,d str,now uint)!Error:
+ ssrc==0 else badvoice
+ next=number(d,"ssrc")?
+ ip=field(d,"ip")?
+ port=number(d,"port")?
+ 0<next<=0xffff_ffff&&0<port<=65535&&is_ip_host(ip) else badvoice
+ modes=json.obj_get(d,"modes") else badvoice
+ _mode=rtp.mode(modes)?
+ media.udp_connect(ip,port) else net
+ req byte[74]
+ bytes.write_u16_be(req[..],0,1)
+ bytes.write_u16_be(req[..],2,70)
+ bytes.write_u32_be(req[..],4,next)
+ media.udp_send(req[..] as str) else net
+ response byte[75]
+ n=media.udp_receive(response[..],5000)
+ n>=0 else net
+ n!=0 else timeout
+ n==74 else badvoice
+ host,local_port=_discovery(response[..74] as str,next)?
+ data=json.object()
+ data.add_str("address",host)
+ data.add_u64("port",local_port)
+ data.add_str("mode",_mode)
+ select=json.object()
+ select.add_str("protocol","udp")
+ select.add_raw("data",data.finish())
+ signal(socket,1,select.finish())?
+ ssrc=next
+ _keepalive=now+5000
+
+pkg Stream<M>.keepalive(now uint)!net:
+ if ssrc==0||now<_keepalive: return
+ packet byte[8]
+ bytes.write_u64_le(packet[..],0,_counter)
+ media.udp_send(packet[..] as str) else net
+ _counter+=1
+ _keepalive=now+5000
+
+_binary<S>(socket *S,op byte,payload str)!Error:
+ buf=str.buf_with_cap(1+payload.len)
+ buf.push_byte(op)
+ buf.push(payload)
+ socket.send(ws.OP_BIN,buf)?
+
+_transition<S>(socket *S,op,tid uint)!Error:
+ d=json.object()
+ d.add_u64("transition_id",tid)
+ signal(socket,op,d.finish())?
+
+Stream<M>._start<S>(socket *S)!Error:
+ selected else badvoice
+ ready=false
+ _dave=true
+ key=media.key_package(user,channel,ssrc) else dave
+ key.len>0 else dave
+ _binary(socket,26,key)?
+
+Stream<M>._activate(tid uint) ?Event!Error:
+ _dave&&media.activate(tid) else dave
+ if ready: return none
+ ready=true
+ Event.ready
+
+pkg Stream<M>.binary<S>(socket *S,op byte,body str) ?Event!Error:
+ body.len>0 else badvoice
+ match op:
+  25: media.external_sender(body) else dave
+  27:
+   _dave else dave
+   proposal=media.proposals(body) else dave
+   if proposal.len>0: _binary(socket,28,proposal)?
+  29|30:
+   _dave&&body.len>2 else badvoice
+   tid=bytes.read_u16_be(body,0)
+   result=media.prepare(tid,op==30,body[2..])
+   if result<0:
+    _transition(socket,31,tid)?
+    _start(socket)?
+   elif result>0:
+    if tid==0: return _activate(0)?
+    _transition(socket,23,tid)?
+  _: return none
+ none
+
+// Speaking can reassign either side of the mapping. Disconnect has no SSRC.
+Stream<M>._bind(member,source uint) uses alloc:
+ if old=_sources.get(member):
+  if old==source: return
+  _=_users.remove(old)
+ if source==0:
+  _=_sources.remove(member)
+  return
+ if previous=_users.get(source): _=_sources.remove(previous)
+ _sources.set(member,source)
+ _users.set(source,member)
+
+Stream<M>._members(d str)!Error:
+ ids=json.obj_get(d,"user_ids") else badvoice
+ it=json.arr_iter(ids)
+ while value=it.next():
+  value.len>2&&value[0]=='"'&&value[value.len-1]=='"' else badvoice
+  member=id(value[1..value.len-1])?
+  if member!=user: media.recognize(member,true) else dave
+ it.ok() else badvoice
+
+pkg Stream<M>.text<S>(socket *S,op uint,d str,now uint) ?Event!Error:
+ match op:
+  2: _select(socket,d,now)?
+  4:
+   !selected&&ssrc>0 else badvoice
+   mode=field(d,"mode")?
+   mode.as_str()==_mode else badvoice
+   key=json.obj_get(d,"secret_key") else badvoice
+   version=number(d,"dave_protocol_version")?
+   version==1||stage&&version==0 else dave
+   _cipher.start(ssrc,_mode,key)?
+   selected=true
+   if version==1:
+    _start(socket)?
+   else:
+    ready=true
+    return Event.ready
+  5:
+   source=number(d,"ssrc")?
+   mask=number(d,"speaking")?
+   member=id(field(d,"user_id")?)?
+   0<source<=0xffff_ffff else badvoice
+   _bind(member,source)
+   return Event.speaking(Speaker{member,source,mask})
+  11: _members(d)?
+  13:
+   member=id(field(d,"user_id")?)?
+   _bind(member,0)
+   media.recognize(member,false) else dave
+  21:
+   // Regular voice calls require DAVE. Never silently downgrade an established call.
+   version=number(d,"protocol_version")?
+   tid=number(d,"transition_id")?
+   version==1&&tid==0&&_dave else dave
+  22:
+   tid=number(d,"transition_id")?
+   tid<=65535 else badvoice
+   return _activate(tid)?
+  24:
+   number(d,"protocol_version")?==1 else dave
+   raw=json.obj_get(d,"epoch") else badvoice
+   epoch=if raw.len>2&&raw[0]=='"'&&raw[raw.len-1]=='"': id(raw[1..raw.len-1])? else: id(raw)?
+   if epoch==1: _start(socket)?
+  _: return none
+ none
+
+pkg Stream<M>.speaking<S>(socket *S,mask uint)!Error:
+ ready else notready
+ mask<=7 else badvoice
+ if _speaking==mask: return
+ d=json.object()
+ d.add_u64("speaking",mask)
+ d.add_u64("delay",0)
+ d.add_u64("ssrc",ssrc)
+ signal(socket,5,d.finish())?
+ _speaking=mask
+
+pkg Stream<M>.wants<S>(socket *S,all bool,except const []uint)!Error:
+ ssrc>0 else notready
+ d=json.object()
+ d.add_u64("any",if all: 100 else: 0)
+ for source in except:
+  0<source<=0xffff_ffff else badvoice
+  key=f"{source}"
+  d.add_u64(key,if all: 0 else: 100)
+ signal(socket,15,d.finish())?
+
+pkg Stream<M>.send<S>(socket *S,opus str,samples uint)!Error:
+ ready else notready
+ 0<opus.len<=1275 else badvoice
+ samples in 120,240,480,960,1920,2880 else badvoice
+ if _speaking==0: speaking(socket,1)?
+ data byte[rtp.MAX_FRAME]
+ wire byte[rtp.MAX_FRAME+32]
+ n=if _dave: media.encrypt(opus,data[..]) else: bytes.copy_slice(data[..],opus)
+ 0<n<=data.len else dave
+ // Refuse accidental passthrough from a custom driver in an encrypted call.
+ if _dave: n>=opus.len+12&&bytes.read_u16_be(data,n-2)==0xfafa else dave
+ len=_cipher.seal(data[..n],wire[..],samples)?
+ media.udp_send(wire[..len] as str) else net
+
+pkg Stream<M>.active() bool: _speaking!=0
+
+pkg Stream<M>.forget():
+ ready=false
+ selected=false
+ _speaking=0
+ _cipher.close()
+ _cipher=rtp.Cipher{}
+
+pkg Stream<M>.receive(wait_ms uint) ?Event!Error:
+ wire byte[rtp.MAX_PACKET+1]
+ count=media.udp_receive(wire[..],wait_ms)
+ count>=0 else net
+ if count<=32||count>rtp.MAX_PACKET: return none
+ // An unknown SSRC can be dropped early. Only trust the header after open.
+ member=_users.get(bytes.read_u32_be(wire,8)) else return none
+ plain byte[rtp.MAX_PACKET]
+ frame=_cipher.open(wire[..count as uint],plain[..]) else return none
+ opus byte[rtp.MAX_FRAME]
+ n=if _dave: media.decrypt(member,frame.data,opus[..]) else: bytes.copy_slice(opus[..],frame.data)
+ if n==0||n>1275: return none
+ audio=str.buf_from(opus[..n] as str)
+ Event.opus(Packet{member,frame.ssrc,frame.sequence,frame.timestamp,audio})
+
+test "IP discovery validates the full datagram, SSRC and address":
+ response byte[74]
+ bytes.write_u16_be(response[..],0,2)
+ bytes.write_u16_be(response[..],2,70)
+ bytes.write_u32_be(response[..],4,42)
+ bytes.write_u16_be(response[..],72,1234)
+ _=bytes.copy_slice(response[8..],"2001:db8::1")
+ address,port=_discovery(response[..] as str,42)?
+ assert(address=="2001:db8::1"&&port==1234)
+ for index in [0,2,7,10]:
+  response[index]^=0x40
+  rejected=false
+  _=_discovery(response[..] as str,42) !badvoice: rejected=true
+  assert(rejected)
+  response[index]^=0x40
+ bytes.fill(response[8..72],'a')
+ _=_discovery(response[..] as str,42) !badvoice: return
+ assert(false)

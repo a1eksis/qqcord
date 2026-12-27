@@ -1,0 +1,545 @@
+/// Message and modal components. Builders return a JSON object so optional fields stay extensible.
+import std/collections
+import std/json
+import std/json_builder: Obj
+import std/owned_set
+import std/str
+import std/url
+import _fields as fields
+import messages
+import snowflake
+
+const ACTION_ROW=1
+const BUTTON=2
+const STRING_SELECT=3
+const TEXT_INPUT=4
+const USER_SELECT=5
+const ROLE_SELECT=6
+const MENTIONABLE_SELECT=7
+const CHANNEL_SELECT=8
+const SECTION=9
+const TEXT_DISPLAY=10
+const THUMBNAIL=11
+const MEDIA_GALLERY=12
+const FILE=13
+const SEPARATOR=14
+const CONTAINER=17
+const LABEL=18
+const FILE_UPLOAD=19
+const RADIO_GROUP=21
+const CHECKBOX_GROUP=22
+const CHECKBOX=23
+const COLLAPSIBLE=24
+const OVERFLOW_MENU=25
+const MENU_ACTION_ITEM=26
+const COLOR_PICKER=28
+
+const PRIMARY=1
+const SECONDARY=2
+const SUCCESS=3
+const DANGER=4
+const LINK=5
+const PREMIUM=6
+const MENU_DEFAULT=1
+const MENU_DANGER=2
+const MENU_LINK=3
+const SHORT=1
+const PARAGRAPH=2
+const IS_COMPONENTS_V2=1<<15
+
+struct Component: kind,id uint,raw str
+
+/// Read an individual Discord component without discarding server-provided fields.
+parse(raw str) Component!badcomponent:
+ kind=fields.kind(raw)
+ (1<=kind<=14||17<=kind<=19||21<=kind<=26||kind==28) else badcomponent
+ id=str.parse_u64_strict(json.obj_get(raw,"id") ??"0") !_: fail badcomponent
+ id<=0xffff_ffff else badcomponent
+ .{=kind id raw}
+
+Component.custom_id() ?Buf uses alloc: json.obj_get_str(raw,"custom_id")
+
+_obj(kind uint) Obj uses alloc:
+ obj=json.object()
+ if kind!=0: obj.add_u64("type",kind)
+ obj
+
+_interactive(kind uint,custom_id str) Obj!badcomponent uses alloc:
+ fields.fits(custom_id,1,100) else badcomponent
+ obj=_obj(kind)
+ obj.add_str("custom_id",custom_id)
+ obj
+
+_list(obj *Obj,key str,entries const []str,lo,hi uint)!badcomponent uses alloc:
+ list=fields.list(entries,lo,hi) !_: fail badcomponent
+ obj.add_raw(key,list)
+
+_action(kind uint,target,label str,style uint,emoji str="") Obj!badcomponent uses alloc:
+ obj=_obj(kind)
+ obj.add_u64("style",style)
+ if kind==BUTTON&&style==PREMIUM:
+  snowflake.valid(target) else badcomponent
+  obj.add_str("sku_id",target)
+  return obj
+ if emoji!="":
+  json.obj_get(emoji,"name")!=none||json.obj_get(emoji,"id")!=none else badcomponent
+  obj.add_raw("emoji",emoji)
+ if label!=""||emoji==""||kind==MENU_ACTION_ITEM:
+  fields.fits(label,1,80) else badcomponent
+  obj.add_str("label",label)
+ if (kind==BUTTON&&style==LINK)||(kind==MENU_ACTION_ITEM&&style==MENU_LINK):
+  target.len<=512 else badcomponent
+  _=url.parse(target) !_: fail badcomponent
+  obj.add_str("url",target)
+ else:
+  fields.fits(target,1,100) else badcomponent
+  obj.add_str("custom_id",target)
+ obj
+
+button(custom_id str,label str="",style uint=PRIMARY,emoji str="") Obj!badcomponent uses alloc:
+ PRIMARY<=style<=DANGER else badcomponent
+ _action(BUTTON,custom_id,label,style,emoji)?
+
+link(address str,label str="",emoji str="") Obj!badcomponent uses alloc: _action(BUTTON,address,label,LINK,emoji)?
+premium(sku_id str) Obj!badcomponent uses alloc: _action(BUTTON,sku_id,"",PREMIUM)?
+
+/// target is the URL for MENU_LINK and a custom_id otherwise.
+menu_item(target,label str,style uint=MENU_DEFAULT) Obj!badcomponent uses alloc:
+ MENU_DEFAULT<=style<=MENU_LINK else badcomponent
+ _action(MENU_ACTION_ITEM,target,label,style)?
+
+menu_group(items const []str,label str="") Obj!badcomponent uses alloc:
+ fields.fits(label,0,80) else badcomponent
+ for item in items: fields.kind(item)==MENU_ACTION_ITEM else badcomponent
+ obj=json.object()
+ if label!="": obj.add_str("label",label)
+ _list(&obj,"components",items,1,8)?
+ obj
+
+overflow(groups const []str) Obj!badcomponent uses alloc:
+ obj=_obj(OVERFLOW_MENU)
+ _list(&obj,"groups",groups,1,8)?
+ count=0
+ for group in groups:
+  items=json.obj_get(group,"components") else badcomponent
+  n=json.arr_len(items) else badcomponent
+  n>0&&n<=8-count else badcomponent
+  count+=n
+ obj
+
+/// One select, radio or checkbox option. Add emoji or default before finish() as needed.
+choice(label,value str,description str="") Obj!badcomponent uses alloc:
+ fields.fits(label,1,100)&&fields.fits(value,1,100)&&fields.fits(description,0,100) else badcomponent
+ obj=json.object()
+ obj.add_str("label",label)
+ obj.add_str("value",value)
+ if description!="": obj.add_str("description",description)
+ obj
+
+_is_select(kind uint) bool: kind==STRING_SELECT||USER_SELECT<=kind<=CHANNEL_SELECT
+
+_limits(obj *Obj,min,max,cap uint)!badcomponent uses alloc:
+ 1<=max<=cap&&min<=max else badcomponent
+ if min==0: obj.add_bool("required",false)
+ if min!=1: obj.add_u64("min_values",min)
+ if max!=1: obj.add_u64("max_values",max)
+
+_choices(obj *Obj,items const []str,lo,hi uint)!badcomponent uses alloc:
+ _list(obj,"options",items,lo,hi)?
+ seen=owned_set.new()
+ for item in items:
+  fields.text(item,"label",1,100) else badcomponent
+  value=json.obj_get_str(item,"value") else badcomponent
+  fields.fits(value,1,100)&&seen.add(value) else badcomponent
+
+/// Static string or auto-populated user, role, mentionable and channel menus.
+select(kind uint,custom_id str,options ?const []str=none,min uint=1,max uint=1) Obj!badcomponent uses alloc:
+ _is_select(kind) else badcomponent
+ obj=_interactive(kind,custom_id)?
+ if kind==STRING_SELECT:
+  items=options else badcomponent
+  _choices(&obj,items,1,25)?
+  max<=items.len else badcomponent
+ else:
+  options==none else badcomponent
+ _limits(&obj,min,max,25)?
+ obj
+
+/// A row of actions, a single select or one legacy modal text input. Prefer label() for new modals.
+row(children const []str) Obj!badcomponent uses alloc:
+ for child in children:
+  kind=fields.kind(child)
+  (kind in BUTTON,OVERFLOW_MENU||children.len==1&&(_is_select(kind)||kind==TEXT_INPUT)) else badcomponent
+ obj=_obj(ACTION_ROW)
+ _list(&obj,"components",children,1,5)?
+ obj
+
+/// Text display for a Components V2 message or a modal.
+text(content str) Obj!badcomponent uses alloc:
+ fields.fits(content,1,4000) else badcomponent
+ obj=_obj(TEXT_DISPLAY)
+ obj.add_str("content",content)
+ obj
+
+section(children const []str,accessory str) Obj!badcomponent uses alloc:
+ for child in children: fields.kind(child)==TEXT_DISPLAY else badcomponent
+ fields.kind(accessory) in BUTTON,THUMBNAIL,OVERFLOW_MENU else badcomponent
+ obj=_obj(SECTION)
+ _list(&obj,"components",children,1,3)?
+ obj.add_raw("accessory",accessory)
+ obj
+
+_media(kind uint,address,description str,spoiler bool) Obj!badcomponent uses alloc:
+ fields.fits(description,0,1024) else badcomponent
+ if str.starts_with(address,"attachment://"):
+  filename=str.strip_prefix(address,"attachment://")
+  filename.len>0&&str.is_utf8(filename) else badcomponent
+ else:
+  kind!=FILE else badcomponent
+  _=url.parse(address) !_: fail badcomponent
+ ref=json.object()
+ ref.add_str("url",address)
+ obj=_obj(kind)
+ obj.add_raw(if kind==FILE: "file" else: "media",ref.finish())
+ if description!="": obj.add_str("description",description)
+ if spoiler: obj.add_bool("spoiler",true)
+ obj
+
+thumbnail(address str,description str="",spoiler bool=false) Obj!badcomponent uses alloc:
+ _media(THUMBNAIL,address,description,spoiler)?
+
+gallery_item(address str,description str="",spoiler bool=false) Obj!badcomponent uses alloc:
+ _media(0,address,description,spoiler)?
+
+gallery(items const []str) Obj!badcomponent uses alloc:
+ obj=_obj(MEDIA_GALLERY)
+ _list(&obj,"items",items,1,10)?
+ for item in items: json.obj_get(item,"media")!=none else badcomponent
+ obj
+
+/// Use the same filename as the corresponding multipart upload.
+file(filename str,spoiler bool=false) Obj!badcomponent uses alloc:
+ address=f"attachment://{filename}"
+ _media(FILE,address,"",spoiler)?
+
+separator(divider bool=true,spacing uint=1) Obj!badcomponent uses alloc:
+ spacing in 1,2 else badcomponent
+ obj=_obj(SEPARATOR)
+ if !divider: obj.add_bool("divider",false)
+ if spacing!=1: obj.add_u64("spacing",spacing)
+ obj
+
+_content(kind uint) bool: kind in ACTION_ROW,SECTION,TEXT_DISPLAY,MEDIA_GALLERY,FILE,SEPARATOR
+
+container(children const []str,accent_color ?uint=none,spoiler bool=false) Obj!badcomponent uses alloc:
+ obj=_obj(CONTAINER)
+ for item in children:
+  kind=fields.kind(item)
+  _content(kind)||kind==COLLAPSIBLE else badcomponent
+ _list(&obj,"components",children,1,39)?
+ if color=accent_color:
+  color<=0xffffff else badcomponent
+  obj.add_u64("accent_color",color)
+ if spoiler: obj.add_bool("spoiler",true)
+ obj
+
+collapsible_item(label str,children const []str,description str="",expanded bool=false) Obj!badcomponent uses alloc:
+ fields.fits(label,1,100)&&fields.fits(description,0,100) else badcomponent
+ for child in children: _content(fields.kind(child)) else badcomponent
+ obj=json.object()
+ obj.add_str("label",label)
+ if description!="": obj.add_str("description",description)
+ if expanded: obj.add_bool("expanded",true)
+ _list(&obj,"components",children,1,39)?
+ obj
+
+collapsible(items const []str) Obj!badcomponent uses alloc:
+ obj=_obj(COLLAPSIBLE)
+ _list(&obj,"items",items,1,10)?
+ for item in items: json.obj_get(item,"components")!=none else badcomponent
+ obj
+
+text_input(custom_id str,style uint=SHORT,required bool=true) Obj!badcomponent uses alloc:
+ style in SHORT,PARAGRAPH else badcomponent
+ obj=_interactive(TEXT_INPUT,custom_id)?
+ obj.add_u64("style",style)
+ if !required: obj.add_bool("required",false)
+ obj
+
+file_upload(custom_id str,min uint=1,max uint=1) Obj!badcomponent uses alloc:
+ obj=_interactive(FILE_UPLOAD,custom_id)?
+ _limits(&obj,min,max,10)?
+ obj
+
+/// Use RADIO_GROUP for one selection or CHECKBOX_GROUP for multiple selections.
+group(kind uint,custom_id str,options const []str,required bool=true) Obj!badcomponent uses alloc:
+ kind in RADIO_GROUP,CHECKBOX_GROUP else badcomponent
+ obj=_interactive(kind,custom_id)?
+ _choices(&obj,options,if kind==RADIO_GROUP: 2 else: 1,10)?
+ if !required: obj.add_bool("required",false)
+ obj
+
+checkbox(custom_id str,checked bool=false) Obj!badcomponent uses alloc:
+ obj=_interactive(CHECKBOX,custom_id)?
+ if checked: obj.add_bool("default",true)
+ obj
+
+color_picker(custom_id str,initial ?uint=none,required bool=true) Obj!badcomponent uses alloc:
+ obj=_interactive(COLOR_PICKER,custom_id)?
+ if color=initial:
+  color<=0xffffff else badcomponent
+  obj.add_u64("default",color)
+ if !required: obj.add_bool("required",false)
+ obj
+
+_input(kind uint) bool:
+ _is_select(kind)||kind in TEXT_INPUT,FILE_UPLOAD,RADIO_GROUP,CHECKBOX_GROUP,CHECKBOX,COLOR_PICKER
+
+label(title,child str,description str="") Obj!badcomponent uses alloc:
+ fields.fits(title,1,45)&&fields.fits(description,0,100) else badcomponent
+ _input(fields.kind(child))&&json.obj_get(child,"disabled")==none else badcomponent
+ obj=_obj(LABEL)
+ obj.add_str("label",title)
+ if description!="": obj.add_str("description",description)
+ obj.add_raw("component",child)
+ obj
+
+// Validate the composed tree once, including nested IDs and cross-component limits.
+const _V2=0
+const _MODAL=100
+const _LEGACY=101
+
+struct _Layout:
+ mode,count,chars uint
+ names owned_set.OwnedStrSet
+ ids collections.U64Set
+
+_Layout.children(raw str,parent uint) bool uses alloc:
+ n=json.arr_len(raw) else return false
+ if n==0||n>40-count: return false
+ if (parent in ACTION_ROW,_MODAL,_LEGACY)&&n>5: return false
+ if parent==SECTION&&n>3: return false
+ it=json.arr_iter(raw)
+ while item=it.next():
+  kind=fields.kind(item)
+  match parent:
+   _V2: if !_content(kind)&&!(kind in CONTAINER,COLLAPSIBLE): return false
+   _MODAL: if !(kind in LABEL,TEXT_DISPLAY,ACTION_ROW): return false
+   _LEGACY: if kind!=ACTION_ROW: return false
+   ACTION_ROW:
+    if mode==_MODAL:
+     if n!=1||kind!=TEXT_INPUT: return false
+    elif kind!=BUTTON&&!(mode==_V2&&kind==OVERFLOW_MENU)&&!(n==1&&_is_select(kind)): return false
+   SECTION: if kind!=TEXT_DISPLAY: return false
+   CONTAINER: if !_content(kind)&&kind!=COLLAPSIBLE: return false
+   COLLAPSIBLE: if !_content(kind): return false
+   OVERFLOW_MENU: if kind!=MENU_ACTION_ITEM: return false
+   _: return false
+  if !visit(item): return false
+ it.ok()
+
+_Layout.visit(raw str) bool uses alloc:
+ node=parse(raw) !_: return false
+ if count==40: return false
+ count++
+ if node.id!=0&&!ids.add(node.id): return false
+ kind=node.kind
+ needs_id=_input(kind)
+ if kind==BUTTON||kind==MENU_ACTION_ITEM:
+  style=fields.kind(raw,"style")
+  if kind==MENU_ACTION_ITEM&&json.obj_get(raw,"style")==none: style=MENU_DEFAULT
+  if kind==BUTTON&&!(PRIMARY<=style<=PREMIUM): return false
+  if kind==MENU_ACTION_ITEM&&!(MENU_DEFAULT<=style<=MENU_LINK): return false
+  link_style=if kind==BUTTON: LINK else: MENU_LINK
+  needs_id=style<link_style
+  if (style==link_style)!=(json.obj_get(raw,"url")!=none): return false
+  if (style==PREMIUM)!=(json.obj_get(raw,"sku_id")!=none): return false
+ if name=node.custom_id():
+  if !needs_id||!fields.fits(name,1,100)||!names.add(name): return false
+ elif needs_id: return false
+ if mode==_MODAL&&json.obj_get(raw,"disabled")!=none: return false
+ match kind:
+  TEXT_DISPLAY:
+   content=json.obj_get_str(raw,"content") else return false
+   n=fields.length(content,4000-chars) else return false
+   if n==0: return false
+   chars+=n
+  ACTION_ROW|CONTAINER|SECTION:
+   if !children(json.obj_get(raw,"components") ??"",kind): return false
+   if kind==SECTION:
+    accessory=json.obj_get(raw,"accessory") else return false
+    if !(fields.kind(accessory) in BUTTON,THUMBNAIL,OVERFLOW_MENU)||!visit(accessory): return false
+  LABEL:
+   child=json.obj_get(raw,"component") else return false
+   if !fields.text(raw,"label",1,45)||!_input(fields.kind(child))||!visit(child): return false
+  COLLAPSIBLE|OVERFLOW_MENU:
+   groups=json.obj_get(raw,if kind==COLLAPSIBLE: "items" else: "groups") else return false
+   if !fields.objects(groups,1,if kind==COLLAPSIBLE: 10 else: 8): return false
+   start=count
+   it=json.arr_iter(groups)
+   while item=it.next():
+    if !children(json.obj_get(item,"components") ??"",kind): return false
+   if !it.ok()||(kind==OVERFLOW_MENU&&count-start>8): return false
+  _: return true
+ true
+
+_layout(raw str,mode uint) bool uses alloc:
+ tree=_Layout{=mode names=owned_set.new() ids=collections.u64_set()}
+ tree.children(raw,mode)
+
+pkg valid_modal(raw str) bool uses alloc: _layout(raw,_MODAL)
+
+/// Build a Components V2 message. A supplied legacy_content selects the older action-row format.
+message(items const []str,ephemeral bool=false,legacy_content ?str=none) Buf!badcomponent uses alloc:
+ list=fields.list(items,1,40) !_: fail badcomponent
+ out=json.object()
+ flags=if ephemeral: 64 else: 0
+ if content=legacy_content:
+  fields.fits(content,0,2000)&&_layout(list,_LEGACY) else badcomponent
+  out.add_str("content",content)
+ else:
+  _layout(list,_V2) else badcomponent
+  flags|=IS_COMPONENTS_V2
+ if flags!=0: out.add_u64("flags",flags)
+ out.add_raw("allowed_mentions",messages.NO_MENTIONS)
+ out.add_raw("components",list)
+ out.into_buf()
+
+test "buttons, links, premium and legacy messages":
+ ok=button("yes","Accept",SUCCESS)?
+ ok.add_u64("id",12)
+ decline=button("no","Decline",DANGER)?
+ docs=link("https://docs.discord.com","Docs")?
+ buy=premium("42")?
+ emoji=button("star",emoji="{\"name\":\"⭐\"}")?
+ item=parse(ok.finish())?
+ assert(item.kind==BUTTON&&item.id==12&&item.custom_id()?=="yes")
+ actions=row([ok.finish(),decline.finish(),docs.finish(),buy.finish(),emoji.finish()])?
+ legacy=message([actions.finish()],legacy_content="@everyone")?
+ assert(json.obj_get(legacy,"flags")==none&&json.obj_get(legacy,"allowed_mentions")==messages.NO_MENTIONS)
+ assert(json.obj_get(docs.finish(),"custom_id")==none&&json.obj_get(buy.finish(),"sku_id")=="\"42\"")
+ v2=message([actions.finish()],ephemeral=true)?
+ assert(json.obj_get(v2,"flags")=="32832"&&json.obj_get(v2,"content")==none)
+
+test "all select kinds and single-select row restriction":
+ a=choice("A","a","First")?
+ b=choice("B","b")?
+ picker=select(STRING_SELECT,"choice",[a.finish(),b.finish()],min=0,max=2)?
+ assert(json.obj_get(picker.finish(),"min_values")=="0")
+ entry=row([picker.finish()])?
+ assert(json.validate(entry.finish()))
+ for kind in USER_SELECT..=CHANNEL_SELECT:
+  users=select(kind,"selected")?
+  control=row([users.finish()])?
+  body=message([control.finish()])?
+  assert(json.obj_get(body,"flags")=="32768")
+ view=picker.finish()
+ _=row([view,view]) !badcomponent: return
+ assert(false)
+
+test "V2 media, separators, containers, sections and collapsible items":
+ title=text("## Release notes")?
+ icon=thumbnail("https://example.com/avatar.png","A smiling quokka",spoiler=true)?
+ head=section([title.finish()],icon.finish())?
+ photo=gallery_item("attachment://view.png","View")?
+ images=gallery([photo.finish()])?
+ document=file("notes.txt",spoiler=true)?
+ line=separator(divider=false,spacing=2)?
+ details=collapsible_item("Download",[document.finish()],"Release artifacts",expanded=true)?
+ more=collapsible([details.finish()])?
+ card=container([head.finish(),images.finish(),line.finish(),more.finish()],accent_color=0x5865f2,spoiler=true)?
+ body=message([card.finish()])?
+ assert(json.obj_get(body,"flags")=="32768"&&str.contains(body,"attachment://notes.txt"))
+ assert(json.obj_get(icon.finish(),"description")=="\"A smiling quokka\"")
+ assert(json.obj_get(card.finish(),"accent_color")=="5793266")
+
+test "overflow menus fit alongside buttons and as section accessories":
+ edit=menu_item("edit","Edit")?
+ remove=menu_item("remove","Remove",MENU_DANGER)?
+ docs=menu_item("https://example.com","Help",MENU_LINK)?
+ actions=menu_group([edit.finish(),remove.finish()],"Actions")?
+ guide=menu_group([docs.finish()])?
+ options=overflow([actions.finish(),guide.finish()])?
+ open=button("open","Open")?
+ controls=row([open.finish(),options.finish()])?
+ body=message([controls.finish()])?
+ assert(json.validate(body)&&json.obj_get(docs.finish(),"custom_id")==none)
+ caption=text("Options")?
+ side=section([caption.finish()],options.finish())?
+ side_body=message([side.finish()])?
+ assert(json.validate(side_body))
+ _=message([controls.finish()],legacy_content="x") !badcomponent: return
+ assert(false)
+
+test "modal text, uploads, radio groups, checkboxes and color picker":
+ input=text_input("notes",PARAGRAPH,required=false)?
+ title=label("Notes",input.finish(),"Optional")?
+ files=file_upload("files",min=0,max=10)?
+ attach=label("Attach",files.finish())?
+ a=choice("One","1")?
+ b=choice("Two","2")?
+ radio=group(RADIO_GROUP,"one",[a.finish(),b.finish()])?
+ single=label("Pick one",radio.finish())?
+ check=group(CHECKBOX_GROUP,"many",[a.finish()],required=false)?
+ many=label("Any",check.finish())?
+ mark=checkbox("mark",checked=true)?
+ confirm=label("Mark it",mark.finish())?
+ form=fields.list([title.finish(),attach.finish(),single.finish(),many.finish(),confirm.finish()],1,5)?
+ assert(valid_modal(form))
+ rgb=color_picker("color",initial=0,required=false)?
+ color=label("Color",rgb.finish())?
+ palette=fields.list([color.finish()],1,5)?
+ assert(valid_modal(palette)&&json.obj_get(rgb.finish(),"default")=="0")
+ old=text_input("old")?
+ old.add_str("label","Notes")
+ old_row=row([old.finish()])?
+ legacy=fields.list([old_row.finish()],1,5)?
+ assert(valid_modal(legacy)&&!_layout(legacy,_LEGACY)&&!_layout(legacy,_V2))
+ disabled=color_picker("x")?
+ disabled.add_bool("disabled",true)
+ _=label("Invalid",disabled.finish()) !badcomponent: return
+ assert(false)
+
+test "aggregate component, text and ID limits":
+ short=text("x")?
+ forty str[40]
+ view=short.finish()
+ for i..40: forty[i]=view
+ valid=message(forty)?
+ assert(json.arr_len(json.obj_get(valid,"components")?)==40)
+ pair=container(forty[..2])?
+ entry=pair.finish()
+ forty[0]=entry
+ too_many=false
+ _=message(forty) !badcomponent: too_many=true
+ assert(too_many)
+ s=str.repeat("é",4000)
+ long=text(s)?
+ duplicate=text("duplicate")?
+ duplicate.add_u64("id",1)
+ assert(!_layout("[{\"type\":10,\"id\":1,\"content\":\"a\"},{\"type\":10,\"id\":1,\"content\":\"b\"}]",_V2))
+ assert(!valid_modal("[{\"type\":18,\"label\":\"L\",\"component\":{\"type\":23,\"custom_id\":\"a\"}},{\"type\":18,\"label\":\"M\",\"component\":{\"type\":23,\"custom_id\":\"a\"}}]"))
+ _=message([long.finish(),duplicate.finish()]) !badcomponent: return
+ assert(false)
+
+test "invalid kinds, styles, IDs, extra JSON, dimensions and URLs are rejected":
+ for invalid in ["{}","{\"type\":20}","{\"type\":2,\"id\":4294967296}","{\"type\":2,\"id\":-1}"]:
+  _=parse(invalid) !badcomponent: continue
+  assert(false)
+ for bad in ["","javascript:alert(1)","https://bad host","file:///tmp/x"]:
+  _=link(bad,"View") !badcomponent: continue
+  assert(false)
+ for bad in ["","{}","{\"type\":2}","{\"type\":10},{}"]:
+  _=message([bad]) !badcomponent: continue
+  assert(false)
+ for style in [0,LINK,PREMIUM,7]:
+  _=button("x","label",style) !badcomponent: continue
+  assert(false)
+ invalid_color=false
+ _=color_picker("x",0x1000000) !badcomponent: invalid_color=true
+ assert(invalid_color)
+ invalid_count=false
+ _=file_upload("x",max=11) !badcomponent: invalid_count=true
+ assert(invalid_count)
+ _=button("") !badcomponent: return
+ assert(false)

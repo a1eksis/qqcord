@@ -1,0 +1,265 @@
+/// Signed Discord interactions and outgoing webhook events behind an HTTPS reverse proxy.
+import std/ed25519
+import std/encoding
+import std/http
+import std/json
+import std/net
+import std/par
+import std/str
+import std/sync
+import std/time
+import interactions
+import _fields as fields
+
+const MAX_BODY=1_048_576
+const MAX_SKEW=300
+const _TIMEOUT_MS=3000
+
+struct Key: _bytes byte[32]
+struct Response: status uint,body Buf
+struct Event: name,timestamp,raw Buf
+
+Event.data() ?str: json.obj_get(json.obj_get(raw,"event")?,"data")
+
+/// Decode the application's public key once at startup.
+key(public_key str) Key!badkey uses alloc:
+ public_key.len==64 else badkey
+ decoded=encoding.hex_decode(public_key) !_: fail badkey
+ out=Key{}
+ for i..32: out._bytes[i]=decoded.as_str()?[i] else badkey
+ out
+
+/// Verify the timestamp and unmodified HTTP body against a hex signature. now is Unix seconds.
+Key.verify(signature,timestamp,body str,now uint) bool uses alloc:
+ _signed(signature,timestamp,body,now)!=none
+
+Key._signed(signature,timestamp,body str,now uint) ?Buf uses alloc:
+ if signature.len!=128||timestamp.len>20||body.len>MAX_BODY: return none
+ sent=str.parse_u64_strict(timestamp) !_: return none
+ skew=if now>=sent: now-sent else: sent-now
+ if skew>MAX_SKEW: return none
+ sig=encoding.hex_decode(signature) !_: return none
+ message=str.buf_with_cap(timestamp.len+body.len)
+ message.push(timestamp)
+ message.push(body)
+ if !ed25519.verify(_bytes[..],message,sig): return none
+ message
+
+// Signature headers are singletons even when field names differ in case.
+_headers(req const *http.Req) ?(str,str):
+ raw=req.raw.as_str()
+ signature ?str=none
+ timestamp ?str=none
+ for h in req.headers:
+  name=raw[h.name_off..h.name_off+h.name_len]
+  if str.eq_ignore_ascii(name,"X-Signature-Ed25519"):
+   if signature!=none: return none
+   signature=raw[h.val_off..h.val_off+h.val_len]
+  elif str.eq_ignore_ascii(name,"X-Signature-Timestamp"):
+   if timestamp!=none: return none
+   timestamp=raw[h.val_off..h.val_off+h.val_len]
+ (signature?,timestamp?)
+
+struct _Envelope: kind,event str
+struct _Notification: kind,timestamp,data str
+
+/// Parse an already authenticated outgoing webhook payload. Pings yield none.
+parse_event(raw str) ?Event!badevent uses alloc:
+ event=_event_fields(raw)? else return none
+ event.raw=str.buf_from(raw)
+ event
+
+_event_fields(raw str) ?Event!badevent uses alloc:
+ frame=fields.read<_Envelope>(raw) else badevent
+ if frame.kind=="0": return none
+ frame.kind=="1" else badevent
+ event=fields.read<_Notification>(frame.event) else badevent
+ name=fields.decode(event.kind) else badevent
+ timestamp=fields.decode(event.timestamp) else badevent
+ name.len>0&&timestamp.len>0 else badevent
+ event.data==""||event.data?[0]=='{' else badevent
+ Event{=name timestamp}
+
+_webhook(raw Buf,handle fn(Event) bool) Response uses alloc:
+ parsed=_event_fields(raw) !_: return .{status=400}
+ if event=parsed:
+  event.raw=raw
+  if !handle(event): return .{status=503}
+ .{status=204}
+
+/// Authenticate before parsing JSON or invoking a handler. Empty interaction replies indicate a separate REST callback.
+Key.respond(req const *http.Req,now uint,handler fn(interactions.Interaction) Buf,events ?fn(Event) bool=none) Response uses alloc:
+ path=req.path()
+ if path!="/interactions"&&(path!="/events"||events==none): return .{status=404}
+ if req.method()!="POST": return .{status=405}
+ body=req.body()
+ if body.len>MAX_BODY: return .{status=413}
+ sig,ts=_headers(req) else return .{status=401}
+ message=_signed(sig,ts,body,now) else return .{status=401}
+ // Reuse the signing buffer for the exact body delivered to either handler.
+ message.drain_prefix(ts.len)
+ if path=="/events":
+  handle=events else return .{status=404}
+  return _webhook(message,handle)
+ x=interactions.parse_owned(message) !_: return .{status=400}
+ if x.kind==interactions.PING: return .{status=200 body=str.buf_from("{\"type\":1}")}
+ kind=x.kind
+ reply=handler(x)
+ if reply.len==0: return .{status=202}
+ if !interactions.valid_response(kind,reply): return .{status=500}
+ .{status=200 body=reply}
+
+struct _Job:
+ stream net.TcpStream
+ signer Key
+ handler fn(interactions.Interaction) Buf
+ events ?fn(Event) bool
+
+_process(job _Job) uses alloc net io:
+ req=http.read_req_timeout(&job.stream,MAX_BODY,_TIMEOUT_MS) catch:
+  limit: {_=http.write_resp_timeout(&job.stream,413,"application/json","",_TIMEOUT_MS);return}
+  badhttp: {_=http.write_resp_timeout(&job.stream,400,"application/json","",_TIMEOUT_MS);return}
+  net: return
+ now=time.unix_ms() !_: return
+ reply=job.signer.respond(&req,now/1000,job.handler,job.events)
+ _=http.write_resp_timeout(&job.stream,reply.status,"application/json",reply.body,_TIMEOUT_MS)
+
+struct Server:
+ _listener http.Server
+ _pool sync.Pool
+ _signer Key
+ _handler fn(interactions.Interaction) Buf
+ _events ?fn(Event) bool
+
+/// Serve POST /interactions and, when events is supplied, POST /events. Workers may call handlers concurrently.
+listen(public_key str,port uint,handler fn(interactions.Interaction) Buf,events ?fn(Event) bool=none,host str="127.0.0.1",workers uint=4) Server!badkey|net|thread uses alloc io net sync:
+ signer=key(public_key)?
+ listener=http.serve_listen(host,port)?
+ pool=sync.pool_new(workers)?
+ .{listener,pool,signer,handler,events}
+
+Server.port() uint!net uses net: _listener.port()?
+
+/// Accept one connection and submit it to the bounded worker pool. Dropping the server drains pending jobs.
+Server.accept()!net|thread uses alloc io net sync:
+ stream=_listener.accept()?
+ par.pool_submit(&_pool,_process,_Job{stream,_signer,_handler,_events}) else thread
+
+// Independent Ed25519 fixtures signed by Node's crypto.sign with a zero test seed.
+const _PUBLIC="3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"
+const _NOW=1700000000
+const _PING="{\"type\":1}\n"
+const _SIG="35aafe7ed584fc0bedbd06eb8c9b993cc32127377d7e966abe8b7e8440d12041b984fbdd8815410684a4f04049914046c7abf67bf2679c22901db1866174930f"
+const _COMMAND="{\"type\":2,\"id\":\"1\",\"application_id\":\"2\",\"token\":\"t\",\"data\":{\"name\":\"ping\"}}"
+const _COMMAND_SIG="9d04ddfc9de8f7f7263447054ebf78947bfb98a3a9de61bdeaf3821b10ba32f709fbae726abbe2092f735fd3805b00b48f7860e8a1debd802db3eccdb2545b06"
+
+_request(path,body,signature str,extra str="") http.Req!badhttp|limit uses alloc:
+ raw=f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {body.len}\r\n"
+ raw.push(f"x-signature-Timestamp: {_NOW}\r\nX-Signature-Ed25519: {signature}\r\n{extra}\r\n{body}")
+ http.parse_req_buf(raw,MAX_BODY+1)?
+
+_handle(x interactions.Interaction) Buf uses alloc:
+ if x.name=="ping"&&x.raw==_COMMAND: return str.buf_from("{\"type\":5}")
+ str.buf_new()
+
+_external(x interactions.Interaction) Buf: str.buf_new()
+_invalid(x interactions.Interaction) Buf uses alloc: interactions.deferred_update()
+_status(reply Response) uint: reply.status
+
+_event(e Event) bool: e.name=="ENTITLEMENT_CREATE"&&e.data()=="{\"id\":\"8\"}"
+
+test "signed verification uses the exact body, Unix seconds and symmetric skew limit":
+ signer=key(_PUBLIC)?
+ stamp=f"{_NOW}"
+ assert(signer.verify(_SIG,stamp,_PING,_NOW+MAX_SKEW))
+ for now in [_NOW+MAX_SKEW+1,_NOW-MAX_SKEW-1]: assert(!signer.verify(_SIG,stamp,_PING,now))
+ assert(!signer.verify(_SIG,stamp,"{\"type\":1}",_NOW))
+ for invalid in ["-1","18446744073709551615","1700000001"]: assert(!signer.verify(_SIG,invalid,_PING,_NOW))
+ assert(!signer.verify("ab",stamp,_PING,_NOW))
+ assert(!signer.verify(str.repeat("x",128),stamp,_PING,_NOW))
+ for invalid in ["","xyz","000000000000000000000000000000000000000000000000000000000000000z"]:
+  _=key(invalid) !badkey: continue
+  assert(false)
+
+test "signed interaction ping, command dispatch and malformed signed JSON":
+ signer=key(_PUBLIC)?
+ ping=_request("/interactions",_PING,_SIG)?
+ pong=signer.respond(&ping,_NOW,_handle)
+ assert(pong.status==200&&pong.body=="{\"type\":1}")
+ cmd=_request("/interactions",_COMMAND,_COMMAND_SIG)?
+ deferred=signer.respond(&cmd,_NOW,_handle)
+ assert(deferred.status==200&&deferred.body=="{\"type\":5}")
+ assert(_status(signer.respond(&cmd,_NOW,_external))==202)
+ assert(_status(signer.respond(&cmd,_NOW,_invalid))==500)
+ tampered=_request("/interactions",_COMMAND,_SIG)?
+ assert(_status(signer.respond(&tampered,_NOW,_handle))==401)
+ broken=_request("/interactions","{","f8d57a72a651cef6ef3abfe290d841b456fc9ff54a227787ce059a5e65695ee8b4854a3b901b28b1dc7a54cdb4527f7dc9d15ee1de60e372d52e928d76567f04")?
+ assert(_status(signer.respond(&broken,_NOW,_handle))==400)
+
+test "signed event pings and notifications are separate from interactions":
+ signer=key(_PUBLIC)?
+ ping=_request("/events","{\"type\":0}","8d4190d8c4dc9d39a48d9e8719df87423789c4276613ca913309c242c28256d72259fbcc5fd9111c60816d28ea4c13531be88284ebfedce07caeda8a19761e02")?
+ assert(_status(signer.respond(&ping,_NOW,_handle))==404)
+ ack=signer.respond(&ping,_NOW,_handle,_event)
+ assert(ack.status==204&&ack.body.len==0)
+ data="{\"type\":1,\"event\":{\"type\":\"ENTITLEMENT_CREATE\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"data\":{\"id\":\"8\"}}}"
+ signature="cb9ed7621e7cc104087b709561edff28391e3ee6d67d6bbef4825e4925d642741d07235d03cb55690b44ce13183accf40b6c3c309e57de30484e6423d8d16f00"
+ parsed=parse_event(data)?
+ decoded=parsed?
+ assert(decoded.raw==data&&_event(decoded))
+ event=_request("/events",data,signature)?
+ assert(_status(signer.respond(&event,_NOW,_handle,_event))==204)
+ wrong=_request("/interactions",data,signature)?
+ assert(_status(signer.respond(&wrong,_NOW,_handle,_event))==400)
+
+test "reject unsigned requests, old timestamps, duplicate headers and oversized bodies":
+ signer=key(_PUBLIC)?
+ missing=http.parse_req_buf(str.buf_from("POST /interactions HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n"),100)?
+ assert(_status(signer.respond(&missing,_NOW,_handle))==401)
+ no_time=http.parse_req_buf(f"POST /interactions HTTP/1.1\r\nHost: local\r\nX-Signature-Ed25519: {_SIG}\r\nContent-Length: 0\r\n\r\n",100)?
+ assert(_status(signer.respond(&no_time,_NOW,_handle))==401)
+ get=http.parse_req_buf(str.buf_from("GET /interactions HTTP/1.1\r\nHost: local\r\n\r\n"),100)?
+ assert(_status(signer.respond(&get,_NOW,_handle))==405)
+ same=f"x-signature-ed25519: {_SIG}\r\n"
+ for header in ["X-Signature-Timestamp: 1700000000\r\n",same.as_str()]:
+  duplicate=_request("/interactions",_PING,_SIG,header)?
+  assert(_status(signer.respond(&duplicate,_NOW,_handle))==401)
+ old=_request("/interactions",_PING,_SIG)?
+ assert(_status(signer.respond(&old,_NOW+301,_handle))==401)
+ oversized=str.repeat("a",MAX_BODY+1)
+ large=_request("/interactions",oversized,_SIG)?
+ assert(_status(signer.respond(&large,_NOW,_handle))==413)
+
+test "webhook rejection permits a retry and malformed event envelopes never dispatch":
+ refused="{\"type\":1,\"event\":{\"type\":\"UNKNOWN\",\"timestamp\":\"2026-01-01T00:00:00Z\"}}"
+ assert(_status(_webhook(str.buf_from(refused),_event))==503)
+ assert(_status(_webhook(str.buf_from("{}"),_event))==400)
+ for bad in ["{\"type\":2}","{\"type\":1}","{\"type\":1,\"event\":{}}","{\"type\":1,\"event\":{\"type\":\"x\"}}","{\"type\":1,\"event\":{\"type\":\"\",\"timestamp\":\"t\"}}","{\"type\":1,\"event\":{\"type\":\"X\",\"timestamp\":\"t\",\"data\":[]}}"]:
+  _=parse_event(bad) !badevent: continue
+  assert(false)
+
+test "signed loopback uses real HTTP and recovers after an unauthenticated request":
+ bot=listen(_PUBLIC,0,_handle,_event,workers=2)?
+ host="127.0.0.1"
+ port=bot.port()?
+ bad=http.connect_keepalive(host,port)?
+ _=bad.write_request("POST",host,port,"/interactions","",_COMMAND)?
+ bot.accept()?
+ rejected=bad.read_resp(1024,timeout_ms=5000)?
+ assert(rejected.status==401)
+ now=time.unix_ms()?/1000
+ seed byte[32]
+ pk byte[32]
+ sig byte[64]
+ ed25519.pk_from_seed(seed,pk)?
+ message=f"{now}{_COMMAND}"
+ ed25519.sign(seed,pk,message,sig)?
+ headers=f"Content-Type: application/json\r\nX-Signature-Timestamp: {now}\r\nX-Signature-Ed25519: "
+ headers.push_hex_slice(sig)
+ headers.push("\r\n")
+ ok=http.connect_keepalive(host,port)?
+ _=ok.write_request("POST",host,port,"/interactions",headers,_COMMAND)?
+ bot.accept()?
+ response=ok.read_resp(1024,timeout_ms=5000)?
+ assert(response.status==200&&response.body()=="{\"type\":5}")
+ assert(response.header("Content-Type")=="application/json")
