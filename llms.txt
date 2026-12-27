@@ -25,4 +25,5 @@
 - [Coverage](https://github.com/a1eksis/qqcord/blob/main/docs/coverage.md) Pinned reference revisions, scope and limitations. In a checkout, run `python3 tools/routes.py --show create_message` or `--show MessageCreateRequest` for an exact upstream contract. Use `--list` to discover names.
 - [DiscordGo index](https://github.com/a1eksis/qqcord/blob/main/docs/discordgo.md) Find an equivalent starting from a Go method.
 - [Testing](https://github.com/a1eksis/qqcord/blob/main/docs/testing.md) Run `sh tools/check.sh` without credentials. Live programs require explicit invocation. [Benchmarks](https://github.com/a1eksis/qqcord/blob/main/docs/performance.md) use synthetic local replay.
+- [QQ upgrade checklist](https://github.com/a1eksis/qqcord/blob/main/docs/limitations.md) Language and SDK limits, replacement criteria and regression checks.
 - [Discord developer docs](https://docs.discord.com/llms.txt) Verify permissions, new fields, rate limits and availability here.

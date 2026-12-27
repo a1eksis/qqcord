@@ -1,12 +1,11 @@
-<p align="center">
-  <img src="brand/headset.svg" width="184" alt="Cocoa the qq quokka waving in a headset">
-</p>
-
-<h1 align="center">qqcord</h1>
+<h1 align="center">
+  <img src="brand/headset.svg" width="172" alt=""><br>
+  qqcord
+</h1>
 
 <p align="center">Discord bots in <a href="https://qq-lang.com/">qq</a>. One interaction handler for the Gateway and signed HTTP.</p>
 
-[Agent guide](llms.txt) · [Cheatsheet](ai.txt) · [API coverage](docs/coverage.md) · [DiscordGo index](docs/discordgo.md) · [Tests](docs/testing.md)
+[Agent guide](llms.txt) · [Cheatsheet](ai.txt) · [API coverage](docs/coverage.md) · [DiscordGo index](docs/discordgo.md) · [Tests](docs/testing.md) · [QQ upgrade checklist](docs/limitations.md)
 
 Use Discord's operation names directly. Pass decimal IDs as strings, build only the JSON you need, and keep the original response available for new fields. The core library requires **qq 0.8.20**, no external packages and no unsafe grants. Voice media has an [optional native driver](docs/voice.md).
 

@@ -1,0 +1,61 @@
+# QQ upgrade checklist
+
+This tracks the shipped [qq 0.8.20 SDK](https://github.com/qq-core/qq/releases/tag/v0.8.20). Treat each item as a migration checklist. Keep the public API stable when replacing an implementation. The first priorities are UDP and streaming compression. See [coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for reproducible checks.
+
+## 1. Native UDP
+
+[Voice](voice.md) uses the optional [POSIX driver](../voice_native/src/media.c) for connected datagrams, deadlines and UDP discovery. The core library needs no unsafe grants. The driver requires a native build on macOS or Linux.
+
+When `std/net` supports UDP, move datagram I/O into QQ. Check address families, source selection, truncated packets, timeouts, reconnects and socket cleanup. Run the two-client voice loopback and a muted join. Keep libdave for encrypted media until an interoperable implementation can replace it independently.
+
+## 2. Stateful DEFLATE
+
+The SDK exposes whole-buffer inflation. Its incremental block state is package-private. The [Gateway codec](../src/_gateway_codec.qq) handles `zlib-stream` by carrying a 32 KiB maximum history across sync flushes. This costs a dictionary copy during decoding.
+
+Switch to a public streaming inflater when it supports partial input, sync flushes and a bounded output size. Keep separate state per connection and discard it on reconnect, including Resume. Recheck split flushes, cross-packet history, malformed input, the 16 MiB ceiling and long-running memory use. Preserve the independent `compress=true` payload mode.
+
+## 3. Zstandard
+
+QQ has no standard Zstandard decoder in this release. The Gateway supports plain JSON, independent zlib payloads and `zlib-stream`. It does not negotiate `zstd-stream`.
+
+When a streaming decoder ships, check [Discord's transport compression rules](https://docs.discord.com/developers/events/gateway#transport-compression). Preserve the decoder between messages, enforce both input and output limits, and start a fresh decoder on a new socket. Test with actual Gateway traffic and a recorded multi-message stream before advertising support.
+
+## 4. Explicitly numbered enums
+
+QQ assigns ordinary enum tags by declaration order. Discord uses sparse wire values. For example, a component separator is `14` and a container is `17`. [Components](../src/components.qq), [commands](../src/commands.qq) and [interactions](../src/interactions.qq) expose named integer constants. Gateway opcodes are also wire numbers.
+
+Adopt explicit enum discriminants once QQ supports assigned numeric values, checked integer conversion and numeric JSON serialization. Round-trip sparse values and retain unknown numbers for forward compatibility. Keep the existing constants available to callers. Permissions and intents remain bitmasks.
+
+## 5. Borrowed JSON projections
+
+`std/json` offers validated iterators and one- or two-key lookups. Repeated lookups can walk the same large document several times. [The field reader](../src/_fields.qq) uses QQ reflection to project raw fields in one pass. [State patches](../src/_state_data.qq) preserve omitted values and explicit nulls separately.
+
+Compare a standard multi-field view against these helpers. Check escaped names, duplicate routing keys, unknown fields, malformed suffixes, exact snowflakes and owner lifetimes. Measure nested interactions and member chunks alongside smaller messages. Incremental speedups must preserve validation at the HTTP and Gateway boundaries.
+
+## 6. Unicode properties
+
+`std/unicode` decodes scalars. [Generated ranges](../src/_command_chars.qq) supply the category, script and lowercase rules needed by [Discord command names](https://docs.discord.com/developers/interactions/application-commands#application-command-naming).
+
+Once the SDK exposes these properties, compare the accepted code points against [the pinned Unicode generator](../tools/names.py). Include Thai and Devanagari signs, uncased letters and characters outside the BMP. Review version differences before deleting the generator, its checks and its license notice.
+
+## 7. Integrated profiling
+
+The release CLI has no `qq profile` command. Use the [native replay programs](performance.md) for release timings. Where available, the standalone macOS sampler can identify hot functions and allocation requests. Instrumented timings include profiler overhead.
+
+When profiling ships, capture the same workloads on arm64 and Linux. Preserve the compiler version, input size, output checks, timing distribution and peak RSS. Compare uninstrumented releases before accepting an optimization.
+
+## 8. Line and branch coverage
+
+The release CLI has no `qq test --coverage` flag. [The current probe](../tools/coverage.py) instruments a disposable copy using native function-entry counters. The optional voice driver has its own check. Neither measures branches or C library internals.
+
+Once built-in coverage is available, compare its inventory with the current one. Check generics, private helpers, error exits, implicit cleanup and native workers. Report functions, lines and branches separately. Remove the probe only after the new tool covers the measured targets.
+
+## 9. Nonblocking TLS reads and cancellation
+
+[WebSocket I/O](../src/_gateway_ws.qq) polls for socket readability before entering a timed TLS record read. A partially received record can hold that read until the I/O deadline. [REST cancellation](rest.md) prevents new work and bounds waits. A synchronous in-flight exchange observes its own deadline.
+
+When the SDK supports readiness-aware TLS reads, check partial records, buffered plaintext, idle CPU, heartbeat latency, cancellation and close behavior. Keep the same bounds on framing and queue growth.
+
+## Checking a new SDK
+
+Use matching compiler and standard library versions in an isolated checkout. Run `sh tools/check.sh`, repeat the relevant [live or loopback checks](testing.md), then install the candidate revision into a fresh consumer. Update the documented minimum, CI binary and checksum together. Record the release that closed each item.
