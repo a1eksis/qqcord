@@ -75,6 +75,14 @@ Run `qq sync`, `qq vendor` and `qq pkg-verify`. Review both entries in `qq.lock`
 
 Import `qqcord/voice` and `voice_native/lib as native`. To use [the probe](../examples/voice.qq) in your app, replace `import src/` with `import qqcord/` and `import voice_native/src/lib` with `import voice_native/lib`. Build with `qq build -t native -L "$lib" -o bot`. Deploy libdave alongside the bot or install it in the runtime's library search path.
 
+### Update a vendored driver
+
+The driver's source lives inside `vendor/qqcord`. To upgrade both packages together on QQ 0.8.21, start in the application directory.
+
+1. Run `qq rm voice_native` to detach the path dependency. QQ keeps its existing grants.
+2. Move `vendor/qqcord` and `vendor/voice_native` to a backup directory. Repeat [`qq add`](../README.md#getting-started) with the new qqcord tag, then run `qq vendor`.
+3. Run `qq add vendor/qqcord/voice_native` and `qq vendor` again. Check that the versions in `qq.lock` match and run `qq sync --locked` and `qq pkg-verify`.
+
 ## Join, send and receive
 
 In qqcord 0.3, functions that call `voice.connect` or `call.resume` need `uses alloc io net sync` for the WebSocket poller. The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with an ephemeral public key pinned to the test server. For Discord, omit the third argument to `voice.connect` and use the default trust store.

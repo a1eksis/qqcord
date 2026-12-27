@@ -22,7 +22,7 @@ Start with [ai.txt](ai.txt) for installation, imports, ownership and offline tes
 - [Cache messages and resolve permissions](docs/state.md)
 - [Persist cursors and settings](docs/storage.md)
 - [Join encrypted voice](docs/voice.md)
-- [Run tests](docs/testing.md)
+- [Update an app and run tests](docs/testing.md)
 - [Measure throughput](docs/performance.md)
 - [Check API coverage](docs/coverage.md)
 - [Map DiscordGo calls](docs/discordgo.md)

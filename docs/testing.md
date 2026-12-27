@@ -26,6 +26,12 @@ The tools and tests are written in QQ. The runner uses Git for the pinned reposi
 
 `qq test` with no arguments checks the package source. Pass `tests` and `examples` explicitly to include generated contracts and example fixtures. The live programs only run when you invoke their entry points.
 
+## Update an application
+
+For apps using the bundled driver, follow the [voice upgrade steps](voice.md#update-a-vendored-driver). For the core package alone, repeat [`qq add`](../README.md#getting-started) with the new tag. If you vendor dependencies, move `vendor/qqcord` aside first and run `qq vendor` after the update. QQ reports `vendor_drift` if an existing copy differs from the new pin.
+
+Review the changes to `qq.toml` and `qq.lock`, then run `qq sync --locked` and `qq pkg-verify`.
+
 ## Live checks
 
 Read public resources and disconnect before Gateway Identify with
