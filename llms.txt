@@ -2,7 +2,7 @@
 
 > Build Discord v10 bots in qq 0.8.20. One handler serves Gateway or signed HTTP interactions. The core has no package dependencies or unsafe grants. Voice media uses a separate native driver.
 
-Install with `qq add github.com/a1eksis/qqcord@v0.1.0`. Consumers import `qqcord/<module>`. In this repository the examples import `src/<module>`. Use `qq doc --compact --all src/interactions.qq` for signatures and `python3 tools/routes.py --show create_message` for a Discord operation or schema.
+Install with `qq add github.com/a1eksis/qqcord@v0.1.0`. Consumers import `qqcord/<module>`. In this repository the examples import `src/<module>`. From an installed project, filter `sigs` in `qq info qqcord --json` by module or operation name. In a qqcord checkout, use `qq doc --compact --all src/interactions.qq` for signatures and `python3 tools/routes.py --show create_message` for a Discord operation or schema.
 
 ## First task
 

@@ -12,13 +12,13 @@ When `std/net` supports UDP, move datagram I/O into QQ. Check address families, 
 
 The SDK exposes whole-buffer inflation. Its incremental block state is package-private. The [Gateway codec](../src/_gateway_codec.qq) handles `zlib-stream` by carrying a 32 KiB maximum history across sync flushes. This costs a dictionary copy during decoding.
 
-Switch to a public streaming inflater when it supports partial input, sync flushes and a bounded output size. Keep separate state per connection and discard it on reconnect, including Resume. Recheck split flushes, cross-packet history, malformed input, the 16 MiB ceiling and long-running memory use. Preserve the independent `compress=true` payload mode.
+Switch to a public streaming inflater when it supports partial input, sync flushes and a per-message output limit. Keep separate state per connection and discard it on reconnect, including Resume. Test a continuous stream that exceeds 16 MiB in total while each individual message stays below the limit. Recheck split flushes, cross-packet history, malformed input, the 16 MiB ceiling and long-running memory use. Preserve the independent `compress=true` payload mode.
 
 ## 3. Zstandard
 
 QQ has no standard Zstandard decoder in this release. The Gateway supports plain JSON, independent zlib payloads and `zlib-stream`. It does not negotiate `zstd-stream`.
 
-When a streaming decoder ships, check [Discord's transport compression rules](https://docs.discord.com/developers/events/gateway#transport-compression). Preserve the decoder between messages, enforce both input and output limits, and start a fresh decoder on a new socket. Test with actual Gateway traffic and a recorded multi-message stream before advertising support.
+When a streaming decoder ships, check [Discord's transport compression rules](https://docs.discord.com/developers/events/gateway#transport-compression). Preserve the decoder between messages even though a WebSocket message ends before the Zstandard frame does. Bound both input and output per message, and start a fresh decoder on a new socket. Test with actual Gateway traffic and a recorded multi-message stream before advertising support.
 
 ## 4. Explicitly numbered enums
 

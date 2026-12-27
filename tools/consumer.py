@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Install qqcord without grants in a fresh project and test the public examples."""
+import json
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,10 @@ def verify(work, source):
     env = dict(os.environ, QQ_HOME=str(work / "home"), QQ_CACHE=str(work / "packages"))
 
     def qq(*args):
-        subprocess.run(["qq", *args], cwd=app, env=env, check=True)
+        pipe = subprocess.PIPE if "--json" in args else None
+        result = subprocess.run(["qq", *args], cwd=app, env=env, check=True, stdout=pipe)
+        if result.stdout is not None:
+            return json.loads(result.stdout)
 
     app = work
     qq("init", "consumer")
@@ -24,6 +28,12 @@ def verify(work, source):
     qq("pkg-verify")
     if "[allow-unsafe]" in (app / "qq.toml").read_text():
         raise SystemExit("The core library must not require unsafe grants")
+    info = qq("info", "qqcord", "--json")
+    (module,) = qq("s", "--pub", "--json", ROOT / "src/routes.qq")["modules"]
+    expected = {"routes." + f["name"] for f in module["fns"]}
+    actual = {s.partition("(")[0] for s in info["sigs"] if s.startswith("routes.")}
+    if not expected or actual != expected:
+        raise SystemExit(f"Installed route names differ from the checkout: {sorted(actual ^ expected)}")
     src = app / "src"
     for example, target in [("app", "main"), ("gateway", "dm")]:
         body = (ROOT / f"examples/{example}.qq").read_text()
@@ -39,7 +49,7 @@ def verify(work, source):
     qq("test", "--fail-only", "-t", "interp", "--strict-borrows", *files)
     qq("build", "-t", "native", "--release", "-o", work / "bot", src / "main.qq")
     subprocess.run([work / "bot", "help"], cwd=app, check=True)
-    print(f"Verified the QQ starter, DM bot and {len(files)-2} guide examples")
+    print(f"Verified {len(expected)} installed routes, the QQ starter, DM bot and {len(files)-2} guide examples")
 
 
 if __name__ == "__main__":

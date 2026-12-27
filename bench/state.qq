@@ -22,8 +22,10 @@ _report(label str,elapsed,n,window uint) uses alloc io:
 _guilds(n uint)!badevent uses alloc io:
  entries=json.array()
  data=vec.with_cap<Buf>(n)
+ deletes=vec.with_cap<Buf>(n)
  for i..n:
   id=f"{_BASE+i}"
+  deletes.push(f"{{\"id\":\"{id}\"}}")
   item=json.object()
   item.add_str("id",id)
   item.add_bool("unavailable",true)
@@ -45,16 +47,22 @@ _guilds(n uint)!badevent uses alloc io:
  ready.add_raw("user","{\"id\":\"1\"}")
  ready.add_raw("guilds",entries.finish())
  c=state.cache()
- start=os.now_ns()
  c.apply("READY",ready.finish())?
+ start=os.now_ns()
  for i..n: c.apply("GUILD_CREATE",data[i].as_str())?
  _report("guild_create",os.now_ns()-start,n,0)
  last=f"{2*_BASE+n*8-1}"
  assert(c.channel(_CHANNEL)!=none&&c.channel(last)!=none)
  start=os.now_ns()
- for i..n: c.apply("GUILD_DELETE",data[i].as_str())?
+ for i..n: c.apply("GUILD_DELETE",deletes[i].as_str())?
  _report("guild_delete",os.now_ns()-start,n,0)
  assert(c.channel(_CHANNEL)==none&&c.channel(last)==none)
+
+_seed(c *state.Cache,n uint)!badevent uses alloc:
+ channels=json.array()
+ for i..n: channels.add_raw(f"{{\"id\":\"{2*_BASE+i}\",\"type\":0,\"name\":\"general\"}}")
+ guild=f"{{\"id\":\"{_GUILD}\",\"member_count\":0,\"channels\":{channels.finish()}}}"
+ c.apply("GUILD_CREATE",guild)?
 
 _message(i uint,channel str) Buf uses alloc:
  msg=json.object()
@@ -76,11 +84,13 @@ _chat(n,window uint)!badevent uses alloc io:
  data=vec.with_cap<Buf>(8192)
  for i..8192: data.push(_message(i,_CHANNEL))
  c=state.cache(window)
+ _seed(&c,1)?
  start=os.now_ns()
  for i..n: c.apply("MESSAGE_CREATE",data[i%8192].as_str())?
  _report("hot_channel",os.now_ns()-start,n,window)
  last=f"{3*_BASE+(n-1)%8192}"
  assert(c.message(_CHANNEL,last)==data[(n-1)%8192].as_str())
+ assert(json.obj_get(c.channel(_CHANNEL)??"","last_message_id")==f"\"{last}\"".as_str())
  if n>window:
   older=f"{3*_BASE+(n-window-1)%8192}"
   assert(c.message(_CHANNEL,older)==none)
@@ -119,9 +129,9 @@ _members(n uint)!badevent uses alloc io:
 
 struct _Event: name str,body Buf
 
-_mix(n uint)!badevent uses alloc io:
+_mix(n uint,burst bool)!badevent uses alloc io:
  c=state.cache(64)
- c.apply("GUILD_CREATE","{\"id\":\"100000000000000000\"}")?
+ _seed(&c,64)?
  data=vec.with_cap<_Event>(8192)
  for i..1024:
   channel=f"{2*_BASE+i%64}"
@@ -146,22 +156,29 @@ _mix(n uint)!badevent uses alloc io:
   data.push(.{"GUILD_MEMBER_REMOVE",remove})
  start=os.now_ns()
  for i..n:
-  e=&data[i%data.len]
+  // Group by event kind for the burst replay. All 1,024 users coexist before removals.
+  at=i%data.len
+  e=&data[if burst: at%1024*8+at/1024 else: at]
   c.apply(e.name,e.body.as_str())?
- _report("member_message_voice",os.now_ns()-start,n,64)
+ _report(if burst: "burst" else: "member_message_voice",os.now_ns()-start,n,64)
+ assert(json.obj_get(c.guild(_GUILD)??"","member_count")=="0")
+ last=(n/8-1)%1024
+ channel=f"{2*_BASE+last%64}"
+ assert(json.obj_get(c.channel(channel)??"","last_message_id")==f"\"{3*_BASE+last}\"".as_str())
  user="400000000000000000"
  assert(c.member(_GUILD,user)==none&&c.presence(_GUILD,user)==none)
  assert(c.voice_state(_GUILD,user)==none&&c.message(_CHANNEL,"300000000000000000")==none)
 
 main()!badevent|usage uses alloc io:
  mode=os.arg_at(1)??"mix"
- fallback=if mode=="guilds": "2048" else: "1000000"
+ fallback=if mode=="guilds": "2048" elif mode=="burst": "1048576" else: "1000000"
  n=str.parse_u64_strict(os.arg_at(2)??fallback) !_: fail usage
  if mode=="guilds": 1<=n<=32768 else usage
+ elif mode=="burst": 8192<=n<=100000000&&n%8192==0 else usage
  elif mode=="members": 1000<=n<=1000000&&n%1000==0 else usage
  else: 8<=n<=100000000&&n%8==0 else usage
  match mode:
-  "mix": _mix(n)?
+  "mix"|"burst": _mix(n,mode=="burst")?
   "members": _members(n)?
   "guilds": _guilds(n)?
   "hot":
