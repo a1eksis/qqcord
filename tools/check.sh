@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 qq --version
 qq sync --locked
 qq pkg-verify
+(cd voice_native && qq sync --locked && qq pkg-verify)
 qq fmt --check src/*.qq tests/*.qq examples/*.qq bench/*.qq voice_native/src/*.qq voice_native/tests/*.qq
 qq check --warn-leaks src/*.qq tests/*.qq examples/*.qq bench/*.qq
 qq lint src/*.qq tests/*_test.qq

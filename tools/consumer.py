@@ -31,7 +31,7 @@ def verify(work, source):
     # Standalone fenced examples share only their installed dependency.
     snippets = app / "guides"
     snippets.mkdir()
-    for doc in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]:
+    for doc in [ROOT / "README.md", ROOT / "ai.txt", *sorted((ROOT / "docs").glob("*.md"))]:
         for n, block in enumerate(re.findall(r"^```qq\n(.*?)^```", doc.read_text(), re.M | re.S), 1):
             (snippets / f"{doc.stem}_{n}.qq").write_text(block)
     files = sorted(src.glob("*.qq")) + sorted(snippets.glob("*.qq"))
