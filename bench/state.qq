@@ -127,6 +127,27 @@ _members(n uint)!badevent uses alloc io:
  c.apply("GUILD_DELETE",delete)?
  assert(c.member(_GUILD,key)==none)
 
+// Keep only one batch of input alive while every cached member is refreshed.
+_refresh(n uint)!badevent uses alloc io:
+ c=state.cache()
+ _seed(&c,1)?
+ for event in ["GUILD_MEMBER_ADD","GUILD_MEMBER_UPDATE"]:
+  mute=if event=="GUILD_MEMBER_ADD": "false" else: "true"
+  elapsed=0
+  for batch..n/1000:
+   rows=vec.with_cap<Buf>(1000)
+   for i..1000:
+    id=4*_BASE+batch*1000+i
+    user=f"{{\"id\":\"{id}\",\"username\":\"Cocoa\",\"global_name\":\"Quokka\",\"avatar\":null,\"discriminator\":\"0\"}}"
+    rows.push(f"{{\"guild_id\":\"{_GUILD}\",\"user\":{user},\"nick\":\"Snow\",\"flags\":0,\"mute\":{mute},\"deaf\":false,\"roles\":[\"1\",\"2\",\"3\"],\"joined_at\":\"2026-03-01T10:15:00Z\",\"pending\":false,\"premium_since\":null,\"avatar\":null,\"banner\":null}}")
+   start=os.now_ns()
+   for row in rows.iter_ref(): c.apply(event,row.as_str())?
+   elapsed+=os.now_ns()-start
+  if event=="GUILD_MEMBER_UPDATE": _report("member_refresh",elapsed,n,0)
+ for i..n:
+  id=f"{4*_BASE+i}"
+  assert(json.obj_get(c.member(_GUILD,id)??"","mute")=="true")
+
 _voice(n uint)!badevent uses alloc io:
  c=state.cache()
  _seed(&c,3)?
@@ -189,12 +210,13 @@ main()!badevent|usage uses alloc io:
  n=str.parse_u64_strict(os.arg_at(2)??fallback) !_: fail usage
  if mode=="guilds": 1<=n<=32768 else usage
  elif mode in "burst","voice": 8192<=n<=100000000&&n%8192==0 else usage
- elif mode=="members": 1000<=n<=1000000&&n%1000==0 else usage
+ elif mode in "members","refresh": 1000<=n<=1000000&&n%1000==0 else usage
  else: 8<=n<=100000000&&n%8==0 else usage
  match mode:
   "mix"|"burst": _mix(n,mode=="burst")?
   "voice": _voice(n)?
   "members": _members(n)?
+  "refresh": _refresh(n)?
   "guilds": _guilds(n)?
   "hot":
    window=str.parse_u64_strict(os.arg_at(3)??"64") !_: fail usage

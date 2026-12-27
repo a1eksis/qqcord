@@ -1,6 +1,7 @@
 /// JSON cache primitives. Gateway updates can omit fields and can explicitly clear them.
 import _wire as wire
 import std/json
+import std/opt
 import std/owned_map: OwnedStrMap
 import std/str
 
@@ -59,22 +60,17 @@ struct _Change: key,value str
 struct _Patch:
  items _Change[8]
  count uint
- index OwnedStrMap<str>
+ index OwnedStrMap<?str>
 
-_Patch.get(key str) ?str:
- for i..count:
-  if items[i].key==key: return items[i].value
- index.get(key)
-
-_Patch.remove(key str):
- if count==0:
-  _=index.remove(key)
-  return
+_Patch.take(key str) ?str:
+ if !index.is_empty(): return opt.take(index.get_mut(key)?)
  for i..count:
   if items[i].key==key:
+   value=items[i].value
    count--
    items[i]=items[count]
-   return
+   return value
+ none
 
 pkg merge(before,delta str,guild bool=false,nested bool=true) Buf!badevent uses alloc:
  patch _Patch
@@ -101,18 +97,16 @@ pkg merge(before,delta str,guild bool=false,nested bool=true) Buf!badevent uses 
   while pair=prior.next():
    raw,value=pair
    name=fields.name(raw,&key) else badevent
-   if delta_value=patch.get(name):
+   if delta_value=patch.take(name):
     if nested&&value[0]=='{'&&delta_value[0]=='{'&&(name in "user","author","member","thread_metadata")&&value!=delta_value:
      child=merge(value,delta_value,nested=false)?
      out.add_raw(name,child)
     else: out.add_raw(name,delta_value)
-    patch.remove(name)
    else: out.add_raw(name,value)
   prior.ok() else badevent
  for i..patch.count: out.add_raw(patch.items[i].key,patch.items[i].value)
- for name,_ in patch.index:
-  value=patch.index.get(name) else badevent
-  out.add_raw(name,value)
+ for i..patch.index.len():
+  if value=opt.take(patch.index.val_mut_at(i)): out.add_raw(patch.index.key_at(i),value)
  out.into_buf()
 
 /// Place the changed field last so hot counters can be rewritten in place.
@@ -153,6 +147,11 @@ pkg edit(raw,section,id,value str) Buf!badevent uses alloc:
 pkg struct Row: raw Buf
 
 pkg replace_raw<T>(row *T,next Buf) uses alloc:
+ // Copy only if the space saved is at least the size of the result.
+ if next.len<=row.raw.cap<=next.cap-next.len:
+  row.raw.clear()
+  row.raw.push(next)
+  return
  drop_val(&row.raw)
  row.raw=next
 
@@ -203,8 +202,8 @@ test "patches retain omitted values, replace nulls and preserve escaped names":
 
  many=merge(next,"{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"x\\\"\":10}")?
  assert(json.obj_get(many,"i")=="9"&&json.obj_get(many,"b")=="2"&&json.obj_get(many,"x\"")=="10")
- escaped=merge(old,"{\"\\u0062\":3}")?
- assert(json.obj_get(escaped,"b")=="3")
+ escaped=merge(old,"{\"b\":0,\"\\u0062\":null,\"d\":4}")?
+ assert(escaped=="{\"name\":\"ä\",\"x\\\"\":1,\"b\":null,\"d\":4}")
 
 test "member rows use the first decoded keys and reject invalid suffixes":
  rows=chunk("[{\"nick\":null,\"\\u0075ser\":{\"\\u0069d\":\"7\",\"id\":\"8\"},\"user\":{\"id\":\"9\"}}]")?
@@ -215,12 +214,16 @@ test "member rows use the first decoded keys and reject invalid suffixes":
  _=chunk("[{\"user\":{\"id\":\"7\"},bad}]") !badevent: return
  assert(false)
 
-test "failed row merges preserve the previous buffer":
+test "a failed merge leaves the row intact and a full update can reuse its buffer":
  rows OwnedStrMap<Row>
  before="{\"nick\":\"active\",\"roles\":[]}"
- assert(set(&rows,"7",before)?)
+ initial=str.buf_from(before)
+ capacity=initial.cap
+ rows.set("7",.{initial})
  rejected=false
  _=set(&rows,"7","{\"nick\":null,}") !badevent: rejected=true
  assert(rejected&&rows.get_ref("7")?.raw.as_str()==before)
- assert(!set(&rows,"7","{\"nick\":null}")?)
- assert(rows.get_ref("7")?.raw.as_str()=="{\"nick\":null,\"roles\":[]}")
+ after="{\"nick\":null,\"roles\":[]}"
+ assert(!set(&rows,"7",after)?)
+ row=rows.get_ref("7")?
+ assert(row.raw==after&&row.raw.cap==capacity)

@@ -17,6 +17,19 @@ Gateway workers publish the number of bytes released by the handler queue. The s
 
 [Earlier runs](https://github.com/a1eksis/qqcord/blob/v0.1.0/docs/performance.md) include eight shards, guild removal and burst traffic.
 
+## Refreshing a million members
+
+The [member refresh](../bench/state.qq) seeds a million members and then applies a full update to each. Changing `mute` from `false` to `true` lets the new record fit in the original buffer. The benchmark checks every member after timing. It builds batches of 1,000 events outside the timer.
+
+| QQ 0.8.21 native release | Peak RSS | Time per update |
+| --- | ---: | ---: |
+| [qqcord 0.3.1](https://github.com/a1eksis/qqcord/tree/v0.3.1) | 1,064 MB | 1,274 ns |
+| qqcord 0.3.2 | 406 MB | 1,144 ns |
+
+These are medians from six runs per build on the same Mac, alternating launch order. Use the same `bench/state.qq` in both checkouts. Peak RSS covers the whole process, including the initial load. The cache reuses the original buffer when the result fits and doing so saves at least as many bytes as it copies. Growing records still take ownership of the new buffer.
+
+The shorter replays varied more. Over 24 runs per build with 2,097,152 events each, median time went from 257 to 261 ns for voice updates and from 173 to 167 ns for mixed traffic. The middle half of the timings overlapped in both workloads.
+
 ## Updating an existing voice state
 
 With QQ 0.8.21, replacing the cached buffer in the existing map slot reduced the median from 235.15 to 224.09 ns per update. Mixed cache churn measured 155.88 and 155.70 ns per event. Both builds used about 6 MB of peak resident memory during the voice replay.
@@ -47,6 +60,7 @@ build/state hot 1000000 64
 build/state hot 1000000 4096
 build/state guilds 2048
 build/state members 1000000
+build/state refresh 1000000
 build/gateway 1500000 1
 build/gateway 4000000 4
 build/gateway 10000000 8

@@ -34,7 +34,7 @@ Missing objects return `none`. `permissions(user,channel)` uses parent overwrite
 
 [Thread list sync](https://docs.discord.com/developers/events/gateway-events#thread-list-sync) replaces active threads for the supplied parent IDs. Omitted `channel_ids` covers the whole guild. An empty array covers no parents. A surviving thread keeps messages and known memberships of other users. The current user's membership follows the new sync. Conflicting guild IDs and mismatched nested user IDs in thread member additions return `badevent` before changing the affected records.
 
-Member and presence coverage depends on [intents and guild size](https://docs.discord.com/developers/events/gateway-events#guild-create). Member chunks extend the cache. An online presence can supply only a user object, without roles. Patches retain omitted fields, including partial user data. Explicit `null` and replacement arrays take effect. Local edits use `remove_presence(guild,user)`, `set_emoji(guild,doc)` and `remove_emoji(guild,id)`. `GUILD_EMOJIS_UPDATE` replaces the full list.
+Member and presence coverage depends on [intents and guild size](https://docs.discord.com/developers/events/gateway-events#guild-create). Member chunks extend the cache. An online presence can supply only a user object, without roles. Patches retain omitted fields, including partial user data. Explicit `null` and replacement arrays take effect. Read merged objects by key because field order can change. Local edits use `remove_presence(guild,user)`, `set_emoji(guild,doc)` and `remove_emoji(guild,id)`. `GUILD_EMOJIS_UPDATE` replaces the full list.
 
 ## Sizing and replay
 

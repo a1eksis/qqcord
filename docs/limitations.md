@@ -60,7 +60,7 @@ When built-in coverage arrives, compare inventories. Check generics, private hel
 
 ## 11. Owned map updates in a dependency
 
-**Resolved for the cache.** [Cache rows](../src/_state_data.qq) own their JSON buffers. A successful merge replaces the buffer in the existing map slot and releases the previous one. If the merge fails, the original row stays intact. The installed package needs no unsafe grants.
+**Resolved for the cache.** [Cache rows](../src/_state_data.qq) own their JSON buffers. A successful merge updates the existing map slot and releases the unused buffer. If the merge fails, the original row stays intact. The installed package needs no unsafe grants.
 
 ## 12. System certificate verification on macOS
 
