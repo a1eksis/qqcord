@@ -135,6 +135,9 @@ test "heartbeat acknowledges the last numbered text or binary message and times 
  hello="{\"op\":8,\"d\":{\"heartbeat_interval\":1000,\"v\":8}}"
  assert(control.dispatch(&socket,ws.OP_TEXT,hello,1000)?==none)
  assert(control.dispatch(&socket,ws.OP_TEXT,"{\"op\":99,\"d\":{},\"seq\":65535}",1100)?==none)
+ for broken in ["{\"op\":1,\"\\u006fp\":2,\"d\":{}}","{\"op\":99,\"d\":{},\"seq\":1,\"seq\":2}","{\"op\":99,\"seq\":1}"]:
+  _=control.dispatch(&socket,ws.OP_TEXT,broken,1100) catch {badvoice: continue}?
+  assert(false)
  control.tick(&socket,2000)?
  assert(number(socket.body,"op")?==3)
  assert(str.contains(socket.body,"\"seq_ack\":65535"))

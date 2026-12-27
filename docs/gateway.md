@@ -3,7 +3,7 @@
 [examples/gateway.qq](../examples/gateway.qq) answers a direct message containing `!ping` with `Pong!`. It opens outbound HTTPS and WebSocket connections. No inbound port, public endpoint or privileged intent is required.
 
 1. Create a bot in the [Developer Portal](https://discord.com/developers/applications), install it in a test guild and enable DMs between members of that guild.
-2. Build from the repository root with QQ 0.8.20.
+2. Build from the repository root with QQ 0.8.21.
 
 ```sh
 qq build -t native --release -o qqcord-gateway examples/gateway.qq
@@ -63,7 +63,9 @@ Combine [intent bits](https://docs.discord.com/developers/events/gateway#gateway
 
 ## Send commands
 
-The first handler argument is a `gateway.Connection`. Each method returns after the worker writes the command or reports a local error. Discord sends any results separately through dispatches. Use decimal strings for snowflakes.
+The first handler argument is a `gateway.Connection`. Each method returns after the worker writes the command or reports a local error. Discord sends results separately through dispatches. Use decimal strings for snowflakes.
+
+In qqcord 0.3, helpers that own a connection or send commands need `uses alloc io sync`. Queuing a command on the built-in transport wakes the socket worker, even during a partial TLS read. A custom `run_with` driver should return from `read` within the requested timeout so the worker can service commands and heartbeats.
 
 | Task | Call on `conn` |
 | --- | --- |
@@ -94,7 +96,7 @@ import std/serde
 
 struct Fields: guild_id str,fields str[1]
 
-status(conn gateway.Connection,guild str)!gateway.SendError uses alloc sync:
+status(conn gateway.Connection,guild str)!gateway.SendError uses alloc io sync:
  data=Fields{guild,["status"]}
  body=serde.to_json_buf(&data)
  conn.send(43,body)?
@@ -121,9 +123,10 @@ The client uses [Gateway v10](https://docs.discord.com/developers/events/gateway
 | Compression setting | Behavior |
 | --- | --- |
 | `zlib_stream=true` | Request [zlib-stream transport compression](https://docs.discord.com/developers/events/gateway#zlib-stream) on every dial. Each socket keeps up to 32 KiB of DEFLATE history and joins binary messages through the next sync flush. Reconnecting starts a fresh stream, including during Resume. |
+| `zstd_stream=true` | Request [zstd-stream](https://docs.discord.com/developers/events/gateway#zstd-stream). Each WebSocket message completes one Gateway payload. The decoder keeps its history until the socket closes. |
 | `compress=true` | Set [Identify payload compression](https://docs.discord.com/developers/events/gateway#payload-compression). Each compressed message has an independent zlib stream. Uncompressed text messages are also accepted. |
 
-Pass either flag in `gateway.Config`. Setting both returns `badgateway`. The client caps compressed input per packet and inflated output at 16 MiB each. Commands always use JSON text. A custom `run_with` driver must negotiate `&compress=zlib-stream` itself when enabled. ETF and zstd-stream are unsupported.
+Choose at most one flag in `gateway.Config`. Combining flags returns `badgateway`. The client limits compressed input and decoded output to 16 MiB each per Gateway payload. Zstandard has a separate 16 MiB window limit. Commands always use JSON text. A custom `run_with` driver must request the configured transport in the WebSocket URL with `&compress=zlib-stream` or `&compress=zstd-stream`. ETF is unsupported.
 
 With `gateway.run`, an initial transport failure returns `net`. Once connected, transient failures retry with randomized backoff up to one minute. Discord reconnect requests can resume immediately. Invalidated sessions start fresh. Five failed fresh connection attempts return `startlimit`. [Fatal close codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes#gateway-gateway-close-event-codes) return `badtoken`, `badshard`, `shardingrequired`, `gatewayversion`, `badintents` or `disallowedintents`. Resolve configuration errors before restarting.
 
@@ -135,4 +138,4 @@ The ordinary test suite uses scripted peers and encrypted loopback. It requires 
 qq test src/gateway.qq src/_gateway*.qq src/shards.qq src/intents.qq examples/gateway.qq
 ```
 
-For an optional live WebSocket check, run `qq run -t native src/_gateway_live.qq` or `qq run -t native src/_gateway_live.qq -- zlib-stream`. Each command verifies Discord TLS and decodes a Hello frame, then closes before Identify. For a read-only authenticated smoke test, see [tests/live_bot.qq](../tests/live_bot.qq).
+For an optional live WebSocket check, run `qq run -t native src/_gateway_live.qq` with no argument or append `-- zlib-stream` or `-- zstd-stream`. Each command verifies Discord TLS and decodes a Hello frame, then closes before Identify. For a read-only authenticated smoke test, see [tests/live_bot.qq](../tests/live_bot.qq).

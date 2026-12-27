@@ -1,12 +1,14 @@
 # Verification
 
-From a clean checkout with [qq 0.8.20](https://github.com/qq-core/qq/releases/tag/v0.8.20) and Git on PATH, run
+From a clean checkout with [qq 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21) and Git on PATH, run
 
 ```sh
 qq run -t native tools/check.qq
 ```
 
-This checks formatting, leak warnings, reachability, the dependency lock, strict borrows, interpreter/native agreement, the external consumer, function coverage and [source parity](coverage.md). Tests use loopback sockets for TLS and signed HTTP and never need a Discord token. The reference checks fetch pinned public files. To run offline, append `-- all /path/to/refs`. Supply a directory containing the three pinned Git checkouts named `discordgo`, `discord-api-docs` and `discord-api-spec`, plus `ucd/UnicodeData.txt` and `ucd/Scripts.txt` from the [Unicode 18.0 data files](https://www.unicode.org/Public/18.0.0/ucd/).
+This checks formatting, leak warnings, reachability, package integrity, strict borrows, interpreter/native agreement, the external consumer, function coverage and [source parity](coverage.md). Tests use loopback sockets for TLS and signed HTTP and never need a Discord token. The reference checks fetch pinned public files. To run offline, append `-- all /path/to/refs`. Supply a directory containing the three pinned Git checkouts named `discordgo`, `discord-api-docs` and `discord-api-spec`, plus `ucd/UnicodeData.txt` and `ucd/Scripts.txt` from the [Unicode 18.0 data files](https://www.unicode.org/Public/18.0.0/ucd/).
+
+The core package and optional driver have no QQ dependencies. With QQ 0.8.21, `qq sync --locked` works without an empty `qq.lock` in either directory. An application that adds qqcord gets a lockfile with the resolved dependency. Keep it with the application and use `qq sync --locked` and `qq pkg-verify` to check a clean install.
 
 | Focus | Command |
 | --- | --- |
@@ -32,6 +34,7 @@ Read public resources and disconnect before Gateway Identify with
 qq run -t native tests/live.qq
 qq run -t native src/_gateway_live.qq
 qq run -t native src/_gateway_live.qq -- zlib-stream
+qq run -t native src/_gateway_live.qq -- zstd-stream
 ```
 
 For a dedicated test bot and guild, compile the checks first. Pass environment variables only to the binaries you intend to run. Use one Gateway test at a time.
@@ -52,6 +55,6 @@ Set `DISCORD_TOKEN` and `DISCORD_GUILD_ID`. For the two write tests set `DISCORD
 | `build/commands` | Check app and command metadata, create a unique guild command, read and edit it. Run the printed command and click Confirm in its private reply within ten minutes. The test removes its own command. Requires Gateway delivery. |
 | [Voice probe](voice.md) | Join muted and deafened, negotiate Voice Gateway and UDP, then leave. No audio is sent. |
 
-Pass `payload` or `zlib-stream` to `build/read` to check each Gateway compression mode. Omit the argument for plain JSON.
+Pass `payload`, `zlib-stream` or `zstd-stream` to `build/read` to check each Gateway compression mode. Omit the argument for plain JSON.
 
 The write checks validate the target guild and attempt cleanup even on error. Forced termination or network failure can leave the test object behind. The commands test avoids bulk registration. Run it in an isolated guild with no concurrent command deployment. The messages test needs view, send, embed, attach, reaction and history permissions.

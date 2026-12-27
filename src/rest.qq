@@ -18,7 +18,7 @@ import routes
 import upload
 
 const API="https://discord.com/api/v10"
-const USER_AGENT="DiscordBot (https://github.com/a1eksis/qqcord, 0.2.1)"
+const USER_AGENT="DiscordBot (https://github.com/a1eksis/qqcord, 0.3.0)"
 
 type Error=TlsDialErr|badurl|badpath|badheader|badjson|badfile|auth|ratelimited|canceled|deadline
 

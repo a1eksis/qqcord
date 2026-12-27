@@ -2,6 +2,7 @@
 import _gateway_session as protocol
 import _gateway_starts as gates
 import gateway
+import params
 import rest
 import routes
 import state
@@ -23,15 +24,14 @@ Plan._check()!badplan:
  0<shards<=0xffff_ffff&&0<max_concurrency<=0xffff_ffff else badplan
  total>0&&remaining<=total&&reset_after_ms<=0xffff_ffff else badplan
 
-_number(raw,key str) uint!badplan:
- value=json.obj_get(raw,key) else badplan
- str.parse_u64_strict(value) !_: fail badplan
+struct _Limits: total,remaining,reset_after,max_concurrency uint
+struct _Discovery: url Buf,shards uint,session_start_limit _Limits
 
 /// Parse a fresh response obtained through an existing REST client.
 parse(raw str) Plan!badplan uses alloc:
- url=json.obj_get_str(raw,"url") else badplan
- limits=json.obj_get(raw,"session_start_limit") else badplan
- p=Plan{=url shards=_number(raw,"shards")? total=_number(limits,"total")? remaining=_number(limits,"remaining")? reset_after_ms=_number(limits,"reset_after")? max_concurrency=_number(limits,"max_concurrency")?}
+ info=params.project<_Discovery>(raw) !_: fail badplan
+ limits=info.session_start_limit
+ p=Plan{info.url.take(),info.shards,limits.total,limits.remaining,limits.reset_after,limits.max_concurrency}
  p._check()?
  p
 
@@ -43,7 +43,7 @@ discover(token str,ctx ?*context.Context=none) Plan!rest.Error|api|badplan uses 
  parse(resp.body())?
 
 // The immutable connection settings live once per bot. Workers own their handler values.
-struct _Bot: token,url,presence Buf,count,intents,threshold,window uint,compress,zlib_stream bool
+struct _Bot: token,url,presence Buf,count,intents,threshold,window uint,compress,zlib_stream,zstd_stream bool
 struct _Shard<D,H>:
  driver D
  handler H
@@ -59,7 +59,7 @@ _worker<D,H>(job _Shard<D,H>) uses alloc io net sync:
  driver=job.driver
  stop=job.stop.clone()
  starts=job.starts.for_shard(job.id)
- cfg=gateway.Config{intents=bot.intents shard_id=job.id shard_count=bot.count large_threshold=bot.threshold presence=bot.presence.as_str() url=bot.url.as_str() compress=bot.compress zlib_stream=bot.zlib_stream}
+ cfg=gateway.Config{intents=bot.intents shard_id=job.id shard_count=bot.count large_threshold=bot.threshold presence=bot.presence.as_str() url=bot.url.as_str() compress=bot.compress zlib_stream=bot.zlib_stream zstd_stream=bot.zstd_stream}
  cache=state.cache(bot.window)
  why=gateway.serve(driver,bot.token,cfg,|conn,event|job.handler.handle(&cache,conn,event),&stop,&starts)
  if why!=protocol.Exit.stop: _=job.errors.as_ref().try_send(why)
@@ -76,7 +76,7 @@ _launch<D,H>(driver D,p *Plan,token str,cfg gateway.Config,make Fn(uint,uint) H 
  session protocol.Session
  _=session.login(token,cfg)?
  n=cfg.shard_count
- shared=par.shared(_Bot{str.buf_from(token),str.buf_from(cfg.url),str.buf_from(cfg.presence),n,cfg.intents,cfg.large_threshold,window,cfg.compress,cfg.zlib_stream})
+ shared=par.shared(_Bot{str.buf_from(token),str.buf_from(cfg.url),str.buf_from(cfg.presence),n,cfg.intents,cfg.large_threshold,window,cfg.compress,cfg.zlib_stream,cfg.zstd_stream})
  starts=gates.starts(n,p.max_concurrency,p.total,p.remaining,p.reset_after_ms)
  errors=par.shared(sync.chan<protocol.Exit>(1))
  jobs=par.scope()
@@ -95,7 +95,7 @@ _launch<D,H>(driver D,p *Plan,token str,cfg gateway.Config,make Fn(uint,uint) H 
 Plan.run<H>(token str,cfg gateway.Config,make Fn(uint,uint) H uses alloc io net sync,ctx ?*context.Context=none,messages_per_channel uint=0)!gateway.Error|badplan uses alloc io net sync:
  stop=context.with_cancel(ctx)
  if stop.done(): return
- _launch(gateway.Discord{cfg.zlib_stream},self,token,cfg,make,stop,messages_per_channel)?
+ _launch(gateway.Discord{cfg.mode()},self,token,cfg,make,stop,messages_per_channel)?
 
 /// Discover, start and join all shards. A handler returning false stops the group.
 run<H>(token str,cfg gateway.Config,make Fn(uint,uint) H uses alloc io net sync,ctx ?*context.Context=none,messages_per_channel uint=0)!Error uses alloc io net sync:
@@ -103,7 +103,8 @@ run<H>(token str,cfg gateway.Config,make Fn(uint,uint) H uses alloc io net sync,
  p=discover(token,ctx) catch {canceled|deadline: return}?
  p.run(token,cfg,make,ctx,messages_per_channel)?
 
-import std/bytes
+import std/deflate
+import std/zstd
 import std/mock
 import std/time
 import std/ws
@@ -114,6 +115,10 @@ test "gateway bot plans own their URL and validate all quota fields":
  p=parse(_SAMPLE)?
  assert(p.url=="wss://gateway.discord.gg/"&&p.shards==2&&p.total==10)
  assert(p.remaining==2&&p.reset_after_ms==64000&&p.max_concurrency==2)
+ ambiguous=str.replace_all(_SAMPLE,"\"remaining\":2","\"remaining\":2,\"\\u0072emaining\":0")
+ rejected_duplicate=false
+ _=parse(ambiguous) !badplan: rejected_duplicate=true
+ assert(rejected_duplicate)
  for raw in ["{}","{\"url\":\"wss://gateway.discord.gg\"}","{\"url\":\"wss://gateway.discord.gg\",\"shards\":\"2\",\"session_start_limit\":{}}"]:
   _=parse(raw) !badplan: continue
   assert(false)
@@ -131,13 +136,13 @@ test "gateway bot plans own their URL and validate all quota fields":
  p._check() !badplan: rejected++
  assert(rejected==4)
 
-enum _Mode: normal replay denied
+enum _Mode: normal zlib zstd denied
 struct _Script: mode _Mode
-struct _Peer: mode _Mode,resuming bool,step uint,id uint
+struct _Peer: mode _Mode,resuming bool,step uint,id uint,zlib deflate.Deflater,zs zstd.Encoder
 
 _Script.open(host str) _Peer!net|badcert|rand|badws:
  assert(host=="gateway.discord.gg"||host=="gateway-east.discord.gg")
- _Peer{=mode resuming=host=="gateway-east.discord.gg"}
+ _Peer{=mode resuming=host=="gateway-east.discord.gg" zlib=deflate.deflater() zs=zstd.encoder()}
 
 _Peer.send(op byte,raw str)!net|rand|badws:
  assert(op==ws.OP_TEXT)
@@ -151,19 +156,18 @@ _Peer.send(op byte,raw str)!net|rand|badws:
  shard=json.obj_get(d,"shard") else badws
  value=json.arr_get(shard,0) else badws
  id=str.parse_u64_strict(value) !_: fail badws
- if mode==_Mode.replay: assert(json.arr_get(shard,1)=="1")
+ if mode in _Mode.zlib,_Mode.zstd: assert(json.arr_get(shard,1)=="1")
  else: assert(json.arr_get(shard,1)=="2")
 
 _Peer._frame(raw Buf) (byte,Buf) uses alloc:
- if mode!=_Mode.replay: return (ws.OP_TEXT,raw)
- // A fresh zlib stream on both initial Identify and Resume.
+ if mode==_Mode.normal: return (ws.OP_TEXT,raw)
  wire=str.buf_new()
- if step==1: wire.push("\x78\x9c")
- wire.push_byte(0)
- bytes.push_u16_le(&wire,raw.len)
- bytes.push_u16_le(&wire,raw.len^0xffff)
- wire.push(raw)
- wire.push("\x00\x00\x00\xff\xff")
+ if mode==_Mode.zstd:
+  zs.write(raw,&wire)
+  zs.flush(&wire)
+ else:
+  zlib.write(raw,&wire)
+  zlib.flush(&wire)
  (ws.OP_BIN,wire)
 
 _Peer.read(timeout int) ?(byte,Buf)!net|rand|badws uses alloc sync:
@@ -173,7 +177,7 @@ _Peer.read(timeout int) ?(byte,Buf)!net|rand|badws uses alloc sync:
  if step==2:
   if resuming: return _frame(str.buf_from("{\"op\":0,\"s\":2,\"t\":\"RESUMED\",\"d\":{}}"))
   return _frame(f"{{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{{\"user\":{{\"id\":\"{id+1}\"}},\"guilds\":[],\"session_id\":\"ok\",\"resume_gateway_url\":\"wss://gateway-east.discord.gg\"}}}}")
- if step==3&&!resuming&&mode==_Mode.replay: return _frame(str.buf_from("{\"op\":7}"))
+ if step==3&&!resuming&&mode in _Mode.zlib,_Mode.zstd: return _frame(str.buf_from("{\"op\":7}"))
  time.sleep_ms(1)
  none
 
@@ -184,7 +188,7 @@ struct _Handler:
  seen par.Shared<sync.Atomic>
  replay bool
 
-_Handler.handle(cache *state.Cache,conn gateway.Connection,event gateway.Event) bool uses alloc sync:
+_Handler.handle(cache *state.Cache,conn gateway.Connection,event gateway.Event) bool uses alloc io sync:
  events++
  if event.name()=="READY":
   assert(events==1)
@@ -211,13 +215,14 @@ test "per-shard factory, ordered independent caches and cooperative group shutdo
  assert(guard.is_canceled())
 
 test "Resume bypasses exhausted quota, preserves the handler and resets stream history":
- p=parse(_SAMPLE)?
- p.remaining=1
- seen=par.shared(sync.atomic(0))
- deadline=context.with_timeout(none,time.from_sec(3))
- ctx=context.with_cancel(&deadline)
- _launch(_Script{_Mode.replay},&p,"example",.{shard_count=1 zlib_stream=true},|id,count|_Handler{=id count seen=seen.clone() replay=true},ctx)?
- assert(seen.as_ref().load()==1)
+ for mode in [_Mode.zlib,_Mode.zstd]:
+  p=parse(_SAMPLE)?
+  p.remaining=1
+  seen=par.shared(sync.atomic(0))
+  deadline=context.with_timeout(none,time.from_sec(3))
+  ctx=context.with_cancel(&deadline)
+  _launch(_Script{mode},&p,"example",.{shard_count=1 zlib_stream=mode==_Mode.zlib zstd_stream=mode==_Mode.zstd},|id,count|_Handler{=id count seen=seen.clone() replay=true},ctx)?
+  assert(seen.as_ref().load()==1)
 
 test "a fatal close cancels sibling sockets and reaches the caller":
  p=parse(_SAMPLE)?

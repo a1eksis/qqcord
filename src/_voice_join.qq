@@ -2,6 +2,8 @@
 
 import snowflake
 import std/json
+import std/json_view as view
+import _fields as fields
 import std/str
 import std/ws
 import _gateway_ws as wss
@@ -55,33 +57,40 @@ _endpoint(endpoint str) (str,uint)!badvoice:
   for c in label: str.is_alnum(c)||c=='-' else badvoice
  (host,port)
 
+struct _Update: guild_id,user_id,channel_id,session_id,endpoint,token view.Field
+
+_text(f view.Field,scratch *Buf) str!badvoice uses alloc:
+ raw=view.raw(f) else badvoice
+ value=fields.string(raw,scratch) else badvoice
+ value.len>0 else badvoice
+ value
+
 /// Feed Gateway event name and raw d object. True once both matching events arrive.
 Join.update(name,data str) bool!badvoice|left uses alloc:
  if name!="VOICE_STATE_UPDATE"&&name!="VOICE_SERVER_UPDATE": return false
- json.validate(data) else badvoice
- if (json.obj_get(data,"guild_id")??"null")=="null": return false
- if id(field(data,"guild_id")?)?!=_guild: return false
+ msg=view.read<_Update>(data,unique=true) !_: fail badvoice
+ if view.optional(msg.guild_id)==none: return false
+ scratch Buf
+ defer clear_secret(scratch[..])
+ if id(_text(msg.guild_id,&scratch)?)?!=_guild: return false
  if name=="VOICE_STATE_UPDATE":
-  if id(field(data,"user_id")?)?!=_user: return false
+  if id(_text(msg.user_id,&scratch)?)?!=_user: return false
   clear_secret(_session[..])
   _session.clear()
-  if json.obj_get(data,"channel_id")=="null"||id(field(data,"channel_id")?)?!=_channel:
+  if msg.channel_id.is_null()||id(_text(msg.channel_id,&scratch)?)?!=_channel:
    clear_secret(_token[..])
    _token.clear()
    fail left
-  session=field(data,"session_id")?
-  _session.push(session)
+  _session.push(_text(msg.session_id,&scratch)?)
  else:
   _host.clear()
   clear_secret(_token[..])
   _token.clear()
-  if json.obj_get(data,"endpoint")=="null": return false
-  input=field(data,"endpoint")?
-  host,port=_endpoint(input)?
+  if msg.endpoint.is_null(): return false
+  host,port=_endpoint(_text(msg.endpoint,&scratch)?)?
   _host.push(host)
   _port=port
-  token=field(data,"token")?
-  _token.push(token)
+  _token.push(_text(msg.token,&scratch)?)
  _complete()
 
 Join._complete() bool: _session.len>0&&_token.len>0&&_host.len>0
@@ -108,7 +117,7 @@ Join._auth(resuming bool,seq int) Buf!badvoice uses alloc:
  d.add_u64("max_dave_protocol_version",1)
  envelope(0,d.finish())
 
-pkg Join.dial(bundle str,resuming bool,seq int) wss.Socket!badvoice|net|badcert|rand|badws uses alloc io net:
+pkg Join.dial(bundle str,resuming bool,seq int) wss.Socket!badvoice|net|badcert|rand|badws uses alloc io net sync:
  auth=_auth(resuming,seq)?
  defer clear_secret(auth[..])
  sock=wss.open(_host,"/?v=8",_port,bundle)?
@@ -175,6 +184,6 @@ test "taking a join consumes credentials without invalidating the IDs":
  assert(moved._complete()&&!j._complete())
  assert(!j.update("VOICE_STATE_UPDATE",_STATE)?)
  assert(j.update("VOICE_SERVER_UPDATE",_SERVER)?)
- for invalid in ["{","{\"guild_id\":2}","{\"guild_id\":\"1\",\"endpoint\":\"\"}","{\"guild_id\":\"1\",\"endpoint\":\"london.discord.media\"}"]:
+ for invalid in ["{","{\"guild_id\":2}","{\"guild_id\":\"1\",\"\\u0067uild_id\":\"2\"}","{\"guild_id\":\"1\",\"endpoint\":\"\"}","{\"guild_id\":\"1\",\"endpoint\":\"london.discord.media\"}"]:
   _=j.update("VOICE_SERVER_UPDATE",invalid) catch {badvoice: continue}?
   assert(false)

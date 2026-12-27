@@ -1,7 +1,7 @@
 /// RTP-size authenticated packets. The unencrypted header is authenticated as AAD.
 
 import std/aead
-// shortcut: QQ 0.8.20 exposes AES-GCM through this SDK module, use std/aead when exported there.
+// shortcut: QQ exposes AES-GCM through this SDK module, use std/aead when exported there.
 import std/_tls_aes as aes
 import std/bytes
 import std/crypto

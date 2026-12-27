@@ -1,21 +1,21 @@
 # Throughput and memory
 
-These are local replay measurements of [qqcord 0.1.0](https://github.com/a1eksis/qqcord/tree/v0.1.0) on an Apple M5 Max, macOS arm64, qq 0.8.20, native release builds. The first table gives the median of three fresh processes for each workload. Peak RSS includes the process, queues and fixtures. Times cover the measured loop. Reproduce the workload on your own host before sizing a deployment.
+These are local replays on an Apple M5 Max running macOS arm64. Each value is the median **nanoseconds per item** from six fresh native release processes. Lower is faster. All three builds use the same [cache](../bench/state.qq) and [Gateway](../bench/gateway.qq) workloads. Each launch order runs once.
 
-| Workload | Items | Time | Items/s | Peak RSS (MB) |
+| Workload | Items | qqcord 0.2.1 / QQ 0.8.20 | qqcord 0.2.1 / QQ 0.8.21 | qqcord 0.3.0 / QQ 0.8.21 |
 | --- | ---: | ---: | ---: | ---: |
-| Mixed cache churn | 1,000,000 | 162.26 ms | 6,162,834 | 4.64 |
-| Mixed cache churn | 10,000,000 | 1.652 s | 6,054,958 | 4.59 |
-| Burst replay, 1,024 active members | 1,048,576 | 180.02 ms | 5,824,677 | 6.59 |
-| One channel, retain 64 messages | 1,000,000 | 244.73 ms | 4,086,085 | 6.65 |
-| One channel, retain 4,096 messages | 1,000,000 | 241.29 ms | 4,144,390 | 9.34 |
-| Guild create, 8 channels each | 2,048 | 3.78 ms | 542,085 | 16.55 |
-| Guild delete, same process | 2,048 | 1.03 ms | 1,994,157 | 16.55 |
-| Members ingested in chunks of 1,000 | 1,000,000 | 329.01 ms | 3,039,375 | 278.53 |
-| Member lookups, same process | 1,000,000 | 45.85 ms | 21,808,823 | 278.53 |
-| Gateway, 1 shard | 1,000,000 | 494.13 ms | 2,023,750 | 2.15 |
-| Gateway, 4 shards | 1,000,000 | 182.78 ms | 5,471,117 | 2.72 |
-| Gateway, 8 shards | 10,000,000 | 988.61 ms | 10,115,212 | 8.81 |
+| Member ingestion | 1,000,000 | 322.86 | 340.53 | 261.63 |
+| Member lookup | 1,000,000 | 53.62 | 66.13 | 37.96 |
+| Mixed cache churn | 1,000,000 | 160.49 | 159.81 | 158.73 |
+| One channel retaining 4,096 messages | 1,000,000 | 239.98 | 237.85 | 234.88 |
+| Gateway, 1 shard | 1,500,000 | 544.91 | 539.22 | 441.69 |
+| Gateway, 4 shards | 4,000,000 | 216.61 | 159.71 | 147.17 |
+
+On the same SDK, ingestion took 23% less time per member. The array iterator validates each complete row, so the ID lookup can stop at the first matching key. Putting the user and ID last in a separate replay left little difference. Median peak RSS for a million cached members was 278 MB. Mixed churn used 4.65 MB and message retention used 9.34 MB.
+
+Gateway workers publish the number of bytes released by the handler queue. The socket worker can usually check the remaining capacity locally. Single-shard replay took 18% less time per dispatch on the same SDK. This host also ran other workloads. The four-shard results varied with scheduling and allocator activity, with peak RSS ranging from 2.64 to 19.87 MB in the six 0.3.0 runs. The lookup loop itself was unchanged. Measure on your own host before sizing a deployment.
+
+[Earlier runs](https://github.com/a1eksis/qqcord/blob/v0.1.0/docs/performance.md) include eight shards, guild removal and burst traffic.
 
 ## What the benchmarks exercise
 
@@ -39,39 +39,53 @@ build/state hot 1000000 64
 build/state hot 1000000 4096
 build/state guilds 2048
 build/state members 1000000
-build/gateway 1000000 1
-build/gateway 1000000 4
+build/gateway 1500000 1
+build/gateway 4000000 4
 build/gateway 10000000 8
 ```
 
 Prefix each run with `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux to collect peak resident memory. macOS reports bytes and Linux reports KiB.
 
+To sample a native build on macOS, compile with symbols and frame pointers. Use an ordinary release build for timings.
+
+```sh
+qq build --profile -t native -o build/gateway-profile bench/gateway.qq
+build/gateway-profile 10000000 1 &
+pid=$!
+sample "$pid" 2 1 -file build/gateway.sample
+wait "$pid"
+```
+
 For a real bot, select only needed [intents](gateway.md), keep [message retention](state.md) bounded, and measure handler latency and queue pressure. Use [shards](sharding.md) for separate guild populations. One guild's traffic stays on its assigned shard. Schedule database work outside hot callbacks and give each REST worker its own [client fork](rest.md).
 
 ## Owned dispatch parsing
 
-The [replay kit](https://github.com/a1eksis/qqcord/releases/download/v0.1.0/qqcord-replay-v0.1.0.tar.gz) includes the three parser programs and the transport checks below. Run `python3 run.py` as described in its README. Each process cycles through the same 1,024 prebuilt `MESSAGE_CREATE` envelopes, validates the event kind and accumulates the sequence, payload size and boundary bytes. All checksums matched. These are median nanoseconds per event across nine single-threaded runs with rotated launch order. Lower is faster.
+The [v0.3.0 replay kit](https://github.com/a1eksis/qqcord/releases/download/v0.3.0/qqcord-replay-v0.3.0.tar.gz) contains the cross-language comparison and loopback fixtures. Follow its README to check out qqcord alongside them. The kit uses synthetic data and temporary keys. It requires no Discord credentials.
+
+Run `python3 run.py` to compare parsing an owned event. Each program cycles through the same 1,024 prebuilt `MESSAGE_CREATE` envelopes, verifies the event name and accumulates the sequence, payload size and boundary bytes. All checksums matched. These are median nanoseconds per event across nine single-threaded runs with rotated launch order.
 
 | Envelope | Events per run | qqcord `gateway.parse` | Go `discordgo.Event` | Rust `serde_json` |
 | --- | ---: | ---: | ---: | ---: |
-| 418 bytes | 500,000 | 151.62 | 675.29 | 579.10 |
-| 6,228 bytes with an embed | 50,000 | 697.26 | 4,639.82 | 1,753.05 |
+| 418 bytes | 500,000 | 147.23 | 647.74 | 560.90 |
+| 6,228 bytes with an embed | 50,000 | 633.96 | 4,512.61 | 1,710.83 |
 
-QQ retains the owned envelope. Go 1.27.4 uses `encoding/json` with [DiscordGo](https://github.com/bwmarrin/discordgo/tree/f43dd94faaacd5b163e9e783f14b5bd8be639fc9) and `json.RawMessage`. Rust 1.100.1 uses `serde_json` 1.0.157 with an owned event name and `Box<RawValue>`. These implementations do different amounts of validation and copying. The comparison excludes typed payload decoding, networking, dispatch and application work.
+QQ 0.8.21 retains the owned envelope. Go 1.27.4 uses `encoding/json` with [DiscordGo](https://github.com/bwmarrin/discordgo/tree/f43dd94faaacd5b163e9e783f14b5bd8be639fc9) and `json.RawMessage`. Rust 1.100.1 uses `serde_json` 1.0.157 with an owned event name and `Box<RawValue>`. They differ in validation and copying. The comparison excludes typed payload decoding, networking, dispatch and application work.
 
 ## Transport checks
 
-Run `sh transport/run.sh` in the replay kit. It uses synthetic data and ephemeral keys on loopback. Keep the matching qqcord checkout beside the scripts as described in the kit. No Discord credentials are needed.
+Run `sh transport/run.sh` in the replay kit. It measures the time from calling `conn.voice` to the worker confirming a local TLS write. In a 40-command run the median was 19 µs and p95 was 25 µs. A worker waiting for incoming data wakes as soon as the handler queues a command. Discord’s network and response time are outside this measurement.
 
-- The TLS WebSocket peer sends one million messages per mode in batches of 64, pausing two milliseconds between batches. It splits one message in every 257, requests a reconnect halfway through and checks the Resume sequence. Each run verified every message in order, each new cache entry, eviction after 64 messages, heartbeats and control frames. Plain JSON, per-payload zlib and `zlib-stream` all passed. Pacing and local peer processing limit throughput.
-- The HTTP client signs each request and verifies the returned command and component data. The load phase queues 16 requests across four persistent connections to the starter’s four workers. It checks private replies, disabled mentions and exact Unicode content for 10,000 echoes. The timings include signing and queueing. TLS and reverse proxy work are excluded.
+The TLS peer then sends one million messages per mode in batches of 64 with a two-millisecond pause. It splits one message in every 257 and requests a reconnect halfway through. The client checks every sequence, payload, cache insertion, eviction after 64 messages, heartbeat and Resume. The table shows one paced run per mode. Repetition in the fixture helps streaming compression.
 
 | Gateway mode | Elapsed including Resume | Message frames before TLS | QQ peak RSS |
 | --- | ---: | ---: | ---: |
-| Plain JSON | 37.18 s | 419.90 MB | 2.80 MB |
-| Payload zlib | 45.59 s | 282.92 MB | 3.06 MB |
-| `zlib-stream` | 41.06 s | 23.13 MB | 3.47 MB |
+| Plain JSON | 42.36 s | 419.90 MB | 3.15 MB |
+| Payload zlib | 58.93 s | 282.92 MB | 3.23 MB |
+| `zlib-stream` | 45.84 s | 23.13 MB | 3.39 MB |
+| `zstd-stream` | 44.07 s | 17.54 MB | 15.86 MB |
 
-The table shows one paced run per mode. Each included 3,892 split messages. The fixture repeats much of the same text across events, which helps streaming compression.
+## Signed interactions
 
-Across five HTTP runs, each batch of 10,000 echoes used 40 sockets in total. Median elapsed time was 862 ms. The median of the five p99 latencies was 2.88 ms, with individual p99 values from 0.88 to 5.67 ms. A separate [Caddy](interactions.md) HTTPS check passed 10,000 echoes and requests on either side of the idle timeout. These loopback figures exclude Discord and internet latency.
+The last step sends signed requests to the unmodified HTTP starter. It checks ping, invalid signatures, stale timestamps, duplicate keys, a command and a button. It then verifies private replies, disabled mentions and exact Unicode content for 10,000 echoes. The client queues 16 requests across four persistent connections to four workers.
+
+Across five runs each batch used 40 sockets in total. Median time for 10,000 echoes was 478 ms. The median of the five p99 latencies was 0.72 ms, ranging from 0.70 to 1.33 ms. Timings include local signing, queueing and response parsing. TLS and reverse proxy work are excluded.

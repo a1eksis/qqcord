@@ -21,7 +21,7 @@ struct _Probe:
  owner,ready bool
  result par.Shared<sync.Atomic>
 
-_Probe.handle(cache *state.Cache,_conn gateway.Connection,event gateway.Event) bool uses alloc sync:
+_Probe.handle(cache *state.Cache,_conn gateway.Connection,event gateway.Event) bool uses alloc io sync:
  if event.name()=="READY":
   cache.apply(event.name(),event.data()) !_: return false
   ready=live.matches(cache.me(),"id",user)
@@ -61,8 +61,8 @@ main()!shards.Error|badid|config|unexpected uses io alloc net sync:
  guard=context.with_timeout(none,time.from_sec(25))
  result=par.shared(sync.atomic(0))
  mode=os.arg_at(1)??""
- mode in "","zlib-stream","payload" else config
- plan.run<_Probe>(token,.{intents=intents.GUILDS zlib_stream=mode=="zlib-stream" compress=mode=="payload"},|id,_|{
+ mode in "","zlib-stream","zstd-stream","payload" else config
+ plan.run<_Probe>(token,.{intents=intents.GUILDS zlib_stream=mode=="zlib-stream" zstd_stream=mode=="zstd-stream" compress=mode=="payload"},|id,_|{
   _Probe{str.buf_from(user),str.buf_from(guild),id==owner,false,result.clone()}
  },ctx=&guard)?
  result.as_ref().load()==1 else unexpected

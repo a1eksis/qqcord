@@ -47,15 +47,13 @@ pkg read<T>(raw str) ?T uses alloc:
 
 // Skip allocating names for unmatched options and components.
 pkg decode(value str,want ?str=none) ?Buf uses alloc:
- if value.len<2||value[0]!='"'||value[value.len-1]!='"': return none
+ text=wire.unquote(value)?
  if key=want:
-  text=value[1..value.len-1]
   if !str.contains(text,"\\"):
    if text==key: return str.buf_from(text)
    return none
- p=json.parser(value)
- out=str.buf_with_cap(value.len-2)
- if !p.parse_str(&out)||p.peek()!=none: return none
+ out=str.buf_with_cap(text.len)
+ json.unescape_str(text,&out) !_: return none
  if key=want: if out!=key: return none
  out
 

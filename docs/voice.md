@@ -2,7 +2,7 @@
 
 `qqcord/voice` handles [Voice Gateway v8](https://docs.discord.com/developers/topics/voice-connections), UDP discovery, authenticated RTP and [DAVE](https://daveprotocol.com/) transitions. Audio is stereo Opus at 48 kHz. Bring an encoder or decoder for PCM.
 
-The optional [voice_native](../voice_native) package is written in QQ and calls POSIX sockets and Discord's libdave directly. The main package has no native dependencies or unsafe grants. The driver targets macOS and Linux and uses QQ 0.8.20's native backend. It installs a process-wide quiet log sink for libdave because the default sink prints MLS traffic.
+The optional [voice_native](../voice_native) package is written in QQ and calls POSIX sockets and Discord's libdave directly. The main package has no native dependencies or unsafe grants. The driver targets macOS and Linux and uses QQ 0.8.21's native backend. It installs a process-wide quiet log sink for libdave because the default sink prints MLS traffic.
 
 ## Install libdave
 
@@ -69,7 +69,7 @@ Import `qqcord/voice` and `voice_native/lib as native`. To use [the probe](../ex
 
 ## Join, send and receive
 
-The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with an ephemeral public key pinned to the test server. For Discord, omit the third argument to `voice.connect` and use the default trust store.
+In qqcord 0.3, functions that call `voice.connect` or `call.resume` need `uses alloc io net sync` for the WebSocket poller. The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with an ephemeral public key pinned to the test server. For Discord, omit the third argument to `voice.connect` and use the default trust store.
 
 1. Enable `intents.GUILD_VOICE_STATES`. Start `pending=voice.join(guild,channel,user)?` using decimal strings and the bot's own user ID from `READY.user.id`. Call `conn.voice(guild,channel)?` on the main Gateway.
 2. Feed `pending.update(event.name(),event.data())?` until both matching dispatches arrive. A null endpoint waits for the replacement. On `left` the bot left or moved. Use fresh credentials on every join or move. Never log voice events, tokens or session keys.

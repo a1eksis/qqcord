@@ -48,8 +48,7 @@ run(args const []str)!failed uses alloc io:
 
 source(file,url,digest str) Buf uses io net alloc:
  raw=if file!="": read(file) else:
-  // shortcut: qq 0.8.20's macOS trust command writes diagnostics to stdout. Remove when fixed.
-  client=http_tls.client(if fs.is_file("/usr/bin/security")&&fs.is_file("/etc/ssl/cert.pem"): "/etc/ssl/cert.pem" else: "")
+  client=http_tls.client()
   res=client.request("GET",url,max_body=8*1024*1024,timeout_ms=30000) !_:
    io.eprintln(f"Cannot download {url}")
    exit(1)

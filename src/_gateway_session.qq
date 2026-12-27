@@ -15,7 +15,13 @@ import std/str
 struct Config:
  intents,shard_id,shard_count,large_threshold uint
  presence,url str
- compress,zlib_stream bool
+ compress,zlib_stream,zstd_stream bool
+
+pkg Config.mode() codec.Mode:
+ if compress: return .payload
+ if zlib_stream: return .zlib
+ if zstd_stream: return .zstd
+ .plain
 
 /// Return the shard responsible for this guild.
 shard_for(guild_id str,count uint) uint!badid|badshard:
@@ -28,8 +34,9 @@ start_delay_ms(shard_id,max_concurrency uint) uint!badshard:
  (shard_id/max_concurrency)*5000
 
 pkg const ENDPOINT="wss://gateway.discord.gg"
-pkg path(zlib_stream bool) str:
- if zlib_stream: return "/?v=10&encoding=json&compress=zlib-stream"
+pkg path(mode codec.Mode) str:
+ if mode==codec.Mode.zstd: return "/?v=10&encoding=json&compress=zstd-stream"
+ if mode==codec.Mode.zlib: return "/?v=10&encoding=json&compress=zlib-stream"
  "/?v=10&encoding=json"
 
 // Identify and Resume carry a bot token. Only accept Discord gateway hosts.
@@ -56,7 +63,7 @@ pkg Session.take() Session:
  Session{id.take(),resume_host.take(),sequence,limits,identify_after,established}
 
 pkg Session.login(token str,cfg Config) Buf!LoginError uses alloc io:
- !(cfg.compress&&cfg.zlib_stream) else badgateway
+ !(cfg.compress&&(cfg.zlib_stream||cfg.zstd_stream)||cfg.zlib_stream&&cfg.zstd_stream) else badgateway
  token.len>0&&token.len<=codec.MAX_OUT else badtoken
  for c in token: 33<=c<=126 else badtoken
  d=json.object()
@@ -179,7 +186,8 @@ test "gateway URLs keep the token on the Discord WSS host":
 
 test "Identify includes chosen intents, sharding, compression and initial presence":
  session Session
- assert(path(false)=="/?v=10&encoding=json"&&path(true)=="/?v=10&encoding=json&compress=zlib-stream")
+ assert(path(codec.Mode.zstd)=="/?v=10&encoding=json&compress=zstd-stream")
+ assert(path(codec.Mode.plain)=="/?v=10&encoding=json"&&path(codec.Mode.zlib)=="/?v=10&encoding=json&compress=zlib-stream")
  p=commands.presence("quokkas")?
  cfg=Config{intents=513 shard_id=2 shard_count=3 large_threshold=90 compress=true presence=p}
  login=session.login("example",cfg)?
@@ -200,6 +208,8 @@ test "invalid Identify parameters fail before network access":
  _=session.login("Bot token",.{}) !badtoken: n++
  _=session.login("abc\ndef",.{}) !badtoken: n++
  _=session.login("example",.{compress=true zlib_stream=true}) !badgateway: n++
+ _=session.login("example",.{compress=true zstd_stream=true}) !badgateway: n++
+ _=session.login("example",.{zlib_stream=true zstd_stream=true}) !badgateway: n++
  _=session.login("example",.{shard_id=2 shard_count=2}) !badshard: n++
  _=session.login("example",.{intents=1<<18}) !badintents: n++
  _=session.login("example",.{large_threshold=49}) !badthreshold: n++
@@ -207,7 +217,7 @@ test "invalid Identify parameters fail before network access":
  _=session.login("example",.{presence="{}"}) !badpresence: n++
  _=shard_for("1",0) !badshard: n++
  _=start_delay_ms(1,0) !badshard: n++
- assert(n==11)
+ assert(n==13)
 
 test "READY updates Resume material, sequence zero is distinct from null":
  session Session

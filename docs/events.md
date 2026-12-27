@@ -6,7 +6,7 @@ Use `gateway.run` directly for a single handler. To register several functions, 
 import qqcord/events
 import qqcord/gateway
 
-announce(conn const *gateway.Connection,event const *gateway.Event) bool uses alloc sync:
+announce(conn const *gateway.Connection,event const *gateway.Event) bool uses alloc io sync:
  activity=gateway.presence("threads",gateway.Activity.watching) !_: return false
  conn.update_presence(activity) !_: return false
  true

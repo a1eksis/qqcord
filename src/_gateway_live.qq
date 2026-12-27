@@ -4,12 +4,13 @@ import _gateway_ws as wss
 import std/os
 import std/ws
 
-main()!net|badcert|rand|badws|badgateway|nohello|usage uses alloc io net:
+main()!net|badcert|rand|badws|badgateway|nohello|usage uses alloc io net sync:
  mode=os.arg_at(1)??""
- stream=mode=="zlib-stream"
- stream||mode=="" else usage
- sock=wss.open("gateway.discord.gg",protocol.path(stream))?
- decoder codec.Stream
+ mode in "","zlib-stream","zstd-stream" else usage
+ stream=mode!=""
+ cfg=protocol.Config{zlib_stream=mode=="zlib-stream" zstd_stream=mode=="zstd-stream"}
+ sock=wss.open("gateway.discord.gg",protocol.path(cfg.mode()))?
+ decoder=codec.stream(cfg.mode())
  for _..8:
   op,raw=sock.read(2500)? else continue
   if stream:
@@ -19,7 +20,7 @@ main()!net|badcert|rand|badws|badgateway|nohello|usage uses alloc io net:
   else: op==ws.OP_TEXT else nohello
   packet=codec.parse(raw)?
   packet.op==10 else nohello
-  if stream: puts("Discord Gateway v10 zlib-stream HELLO verified")
+  if stream: puts(f"Discord Gateway v10 {mode} HELLO verified")
   else: puts("Discord Gateway v10 HELLO verified")
   sock.finish()
   return

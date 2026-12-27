@@ -160,13 +160,25 @@ pkg set(map *OwnedStrMap<Buf>,key,value str) bool!badevent uses alloc:
   map.set(key,next)
  false
 
+// Array iterators already validated each row, so stop at the first matching key.
+_first(entry,key str) ?str uses alloc:
+ it=json.obj_iter(entry)
+ escaped Buf
+ while pair=it.next():
+  if fields.name(pair.0,&escaped)==key: return pair.1
+ none
+
+_row_id(entry str,voice bool=false) ?str uses alloc:
+ if voice: return wire.id(_first(entry,"user_id")?)
+ user=_first(entry,"user")?
+ wire.id(_first(user,"id")?)
+
 pkg load(map *OwnedStrMap<Buf>,arr str,voice bool=false)!badevent uses alloc:
  if arr=="": return
  it=json.arr_iter(arr)
  while entry=it.next():
-  id=if voice: wire.field(entry,"user_id") else: wire.user(entry)
-  uid=id else badevent
-  map.set(uid,str.buf_from(entry))
+  id=_row_id(entry,voice) else badevent
+  map.set(id,str.buf_from(entry))
  it.ok() else badevent
 
 pkg chunk(arr str) Vec<(str,str)>!badevent uses alloc:
@@ -174,7 +186,7 @@ pkg chunk(arr str) Vec<(str,str)>!badevent uses alloc:
  if arr=="": return rows
  it=json.arr_iter(arr)
  while entry=it.next():
-  id=wire.user(entry) else badevent
+  id=_row_id(entry) else badevent
   rows.push((id,entry))
  it.ok() else badevent
  rows
@@ -188,3 +200,12 @@ test "patches retain omitted values, replace nulls and preserve escaped names":
  assert(json.obj_get(many,"i")=="9"&&json.obj_get(many,"b")=="2"&&json.obj_get(many,"x\"")=="10")
  escaped=merge(old,"{\"\\u0062\":3}")?
  assert(json.obj_get(escaped,"b")=="3")
+
+test "member rows use the first decoded keys and reject invalid suffixes":
+ rows=chunk("[{\"nick\":null,\"\\u0075ser\":{\"\\u0069d\":\"7\",\"id\":\"8\"},\"user\":{\"id\":\"9\"}}]")?
+ assert(rows.len==1&&rows[0].0=="7")
+ voices OwnedStrMap<Buf>
+ load(&voices,"[{\"mute\":true,\"user_\\u0069d\":\"7\"}]",true)?
+ assert(voices.has("7"))
+ _=chunk("[{\"user\":{\"id\":\"7\"},bad}]") !badevent: return
+ assert(false)

@@ -40,18 +40,19 @@ struct _Flow:
  events par.Shared<sync.Chan<Event>>
  out par.Shared<sync.Chan<commands.Request>>
  ack par.Shared<sync.Chan<bool>>
- bytes par.Shared<sync.Atomic>
+ released par.Shared<sync.Atomic>
+ sent,ceiling uint
  guard context.Context
 
 _flow(guard context.Context) _Flow uses alloc sync:
  events=par.shared(sync.chan<Event>(_MAX_EVENTS))
  out=par.shared(sync.chan<commands.Request>(1))
  ack=par.shared(sync.chan<bool>(1))
- size=par.shared(sync.atomic(0))
- _Flow{=events out ack bytes=size =guard}
+ released=par.shared(sync.atomic(0))
+ _Flow{=events out ack released ceiling=_MAX_BYTES =guard}
 
 _Flow.clone() _Flow uses sync:
- _Flow{events.clone(),out.clone(),ack.clone(),bytes.clone(),guard.clone()}
+ _Flow{events.clone(),out.clone(),ack.clone(),released.clone(),sent,ceiling,guard.clone()}
 
 _Flow.shutdown() uses sync:
  out.as_ref().shutdown()
@@ -59,16 +60,17 @@ _Flow.shutdown() uses sync:
  events.as_ref().shutdown()
 
 _Flow.room(n uint) bool uses sync:
- bytes.as_ref().load()+n<=_MAX_BYTES&&events.as_ref().len_approx()<_MAX_EVENTS
+ // The consumer alone publishes released bytes. Unsigned distances survive wraparound.
+ if n>ceiling-sent: ceiling=released.as_ref().load()+_MAX_BYTES
+ n<=ceiling-sent&&events.as_ref().len_approx()<_MAX_EVENTS
 
 // There is one producer. After room(), send can only wait for the consumer
 // to finish releasing its already claimed slot, never for a handler to return.
 _Flow.push(event Event) bool uses alloc sync:
  n=event._raw.len
- _=bytes.as_ref().add(n)
- if events.as_ref().send(event): return true
- _=bytes.as_ref().sub(n)
- false
+ if !events.as_ref().send(event): return false
+ sent+=n
+ true
 
 _now() uint uses io: os.now_ns()/1000000
 
@@ -78,13 +80,8 @@ _beat<S>(socket *S,s *protocol.Session,pulse *protocol.Pulse,now uint)!net|rand|
  socket.send(ws.OP_TEXT,payload)?
  pulse.beat(now)
 
-_body(kind byte,msg Buf,compress bool) Buf!badgateway uses alloc:
- if kind==ws.OP_TEXT: return msg
- kind==ws.OP_BIN&&compress else badgateway
- codec.inflate(msg)?
-
-_drive<S>(socket *S,s *protocol.Session,auth str,compress bool,flow *_Flow,starts ?*gates.Starts=none,zlib_stream bool=false) protocol.Exit!net|rand|badws|badgateway uses alloc io net sync:
- stream codec.Stream
+_drive<S>(socket *S,s *protocol.Session,auth str,mode codec.Mode,flow *_Flow,starts ?*gates.Starts=none) protocol.Exit!net|rand|badws|badgateway uses alloc io net sync:
+ stream=codec.stream(mode)
  pulse protocol.Pulse
  rng=rand.seed_os()?
  hello_by=_now()+10000
@@ -131,10 +128,10 @@ _drive<S>(socket *S,s *protocol.Session,auth str,compress bool,flow *_Flow,start
    code=if msg.len>=2: bytes.read_u16_be(msg,0) else: 0
    return protocol.closed(code)
   raw Buf
-  if zlib_stream:
-   kind==ws.OP_BIN else badgateway
-   raw=stream.push(msg)? else continue
-  else: raw=_body(kind,msg,compress)?
+  if kind==ws.OP_BIN: raw=stream.push(msg)? else continue
+  else:
+   kind==ws.OP_TEXT&&(mode==codec.Mode.plain||mode==codec.Mode.payload) else badgateway
+   raw=msg
   packet=codec.parse(raw)?
   match packet.op:
    10:
@@ -180,23 +177,25 @@ _drive<S>(socket *S,s *protocol.Session,auth str,compress bool,flow *_Flow,start
  socket.finish()
  protocol.Exit.stop
 
-pkg struct Discord: zlib_stream bool
+pkg struct Discord: mode codec.Mode
 pkg Discord.open(host str) wss.Socket!net|rand|badws|badcert uses alloc io net:
- wss.open(host,protocol.path(zlib_stream))?
+ wss.open(host,protocol.path(mode))?
 
 struct _Job<D>:
  driver D
  host,auth Buf
- compress,zlib_stream bool
+ mode codec.Mode
  session protocol.Session
  flow _Flow
+ conn Connection
 
 _connect<D>(j *_Job<D>,starts ?*gates.Starts) protocol.Exit!net|rand|badws|badcert|badgateway uses alloc io net sync:
  if gate=starts:
   if j.session.sequence==none&&!gate.wait(&j.flow.guard,claim=true): return protocol.Exit.stop
  defer: if gate=starts: gate.finish()
  socket=j.driver.open(j.host)?
- _drive(&socket,&j.session,j.auth,j.compress,&j.flow,starts,j.zlib_stream)?
+ if D.type_id==Discord.type_id: j.conn.install(socket.waker()?)
+ _drive(&socket,&j.session,j.auth,j.mode,&j.flow,starts)?
 
 _pump<D>(j *_Job<D>,starts ?gates.Starts) protocol.Exit!net|rand|badws|badcert|badgateway uses alloc io net sync:
  if ticket=starts: return _connect(j,&ticket)?
@@ -219,11 +218,13 @@ _cycle<D>(driver D,host Buf,s protocol.Session,auth Buf,cfg Config,guard context
  worker=flow.clone()
  ticket ?gates.Starts=none
  if gate=starts: ticket=gate.for_shard(cfg.shard_id)
- job=par.go(_serve<D>,(_Job<D>{driver,host,auth,cfg.compress,cfg.zlib_stream,s,worker},ticket))?
  conn=commands.connection(flow.out.clone(),flow.ack.clone(),cfg.intents)
+ job=par.go(_serve<D>,(_Job<D>{driver,host,auth,cfg.mode(),s,worker,conn.clone()},ticket))?
  stopped=false
+ drained=0
  while item=flow.events.as_ref().recv():
-  _=flow.bytes.as_ref().sub(item._raw.len)
+  drained+=item._raw.len
+  flow.released.as_ref().store(drained)
   conn.latency_ms=item._latency
   if flow.guard.done()||!handle(conn.clone(),item):
    stopped=true
@@ -279,7 +280,7 @@ _wait(guard *context.Context,ms uint) uses alloc io sync:
 /// Deliver ordered dispatches until the handler returns false or ctx is canceled.
 /// Pass the bot token without an Authorization prefix. Reconnects resume the session automatically.
 run(token str,cfg Config,handle Fn(Connection,Event) bool uses alloc io net sync,ctx ?*context.Context=none)!Error uses alloc io net sync:
- run_with(Discord{cfg.zlib_stream},token,cfg,handle,ctx)?
+ run_with(Discord{cfg.mode()},token,cfg,handle,ctx)?
 
 /// Use a trusted, copyable WebSocket dialer. Its socket receives the raw Identify or Resume payload.
 run_with<D>(driver D,token str,cfg Config,handle Fn(Connection,Event) bool uses alloc io net sync,ctx ?*context.Context=none)!Error uses alloc io net sync:
@@ -466,10 +467,10 @@ test "timeouts and missing heartbeat ACKs trigger bounded reconnects":
  s protocol.Session
  auth=s.login("example",.{intents=513})?
  idle=_Peer{mode=_Mode.idle}
- assert(_drive(&idle,&s,auth,false,&flow)?==protocol.Exit.retry)
+ assert(_drive(&idle,&s,auth,codec.Mode.plain,&flow)?==protocol.Exit.retry)
  assert(!idle.logged)
  zombie=_Peer{mode=_Mode.zombie}
- assert(_drive(&zombie,&s,auth,false,&flow)?==protocol.Exit.retry)
+ assert(_drive(&zombie,&s,auth,codec.Mode.plain,&flow)?==protocol.Exit.retry)
  assert(zombie.beat&&zombie.logged)
 
 test "reconnect can precede Hello, invalid session controls re-identification":
@@ -477,7 +478,7 @@ test "reconnect can precede Hello, invalid session controls re-identification":
  s protocol.Session
  for mode in [_Mode.invalid,_Mode.valid,_Mode.ignore]:
   peer=_Peer{=mode}
-  why=_drive(&peer,&s,"",false,&flow)?
+  why=_drive(&peer,&s,"",codec.Mode.plain,&flow)?
   if mode==_Mode.invalid: assert(why==protocol.Exit.restart)
   elif mode==_Mode.valid: assert(why==protocol.Exit.retry)
   else: assert(why==protocol.Exit.resume)
@@ -526,11 +527,17 @@ test "bounded event queue reports backpressure without silently skipping events"
  s protocol.Session
  auth=s.login("example",.{intents=513})?
  peer=_Peer{mode=_Mode.overload}
- assert(_drive(&peer,&s,auth,false,&flow)?==protocol.Exit.backlog)
+ assert(_drive(&peer,&s,auth,codec.Mode.plain,&flow)?==protocol.Exit.backlog)
  assert(flow.events.as_ref().len_approx()==128)
- flow.bytes.as_ref().store(33554432)
- assert(!flow.room(1))
- assert(flow.bytes.as_ref().load()==33554432)
+ bytes=_flow(context.background())
+ bytes.sent=_MAX_BYTES
+ assert(!bytes.room(1))
+ bytes.released.as_ref().store(1)
+ assert(bytes.room(1)&&!bytes.room(2))
+ bytes.sent=0xffff_ffff_ffff_ffff
+ bytes.ceiling=bytes.sent
+ bytes.released.as_ref().store(bytes.sent-2)
+ assert(bytes.room(_MAX_BYTES-2)&&!bytes.room(_MAX_BYTES-1))
 
 test "reconnect policy distinguishes fatal codes and jitters transient failures":
  rng=rand.rng(40)

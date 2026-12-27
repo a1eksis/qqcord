@@ -105,7 +105,7 @@ channels(bot *rest.Client,guild_id str) Buf!rest.Error|api uses alloc io net syn
  rest.expect(resp)?
 ```
 
-`rest.Options.headers` accepts a slice of `rest.Header{name,value}`. Managed fields, framing overrides and control characters are rejected. Cancellation stops waits and prevents another request. In-flight synchronous I/O observes its timeout. DNS and system certificate checks can take longer. On macOS, the system trust tool may print certificate diagnostics before the application's output.
+`rest.Options.headers` accepts a slice of `rest.Header{name,value}`. Managed fields, framing overrides and control characters are rejected. Cancellation stops waits and prevents another request. In-flight synchronous I/O observes its timeout. DNS and system certificate checks can take longer.
 
 ## Rate limits and retries
 

@@ -1,7 +1,7 @@
 /// Gateway JSON framing. Store offsets so the original buffer can move to a handler.
 
-import std/bytes
-import std/gzip
+import std/deflate
+import std/zstd
 import std/json
 import std/str
 
@@ -60,70 +60,43 @@ pkg wrap(op uint,raw str) Buf!toolarge uses alloc:
  obj.into_buf()
 
 const _MAX_IN=16_777_216
-const _RETAIN=256*1024
-const _FLUSH="\x00\x00\xff\xff"
+pkg enum Mode: plain payload zlib zstd
 
-// RFC 1950 CMF/FLG with DEFLATE, a valid window and no preset dictionary.
-_window(header str) uint!badgateway:
- header.len>=2&&header[0]&15==8&&header[0]>>4<=7&&header[1]&32==0&&bytes.read_u16_be(header,0)%31==0 else badgateway
- 1<<(8+(header[0]>>4))
-
-/// One zlib-stream dictionary per socket. Allocates nothing until its first binary message.
+// The decoder and its history belong to one WebSocket, including on Resume.
 pkg struct Stream:
- _wire,_out Buf
- _window_size,_history,_base uint
+ _deflate deflate.Inflater
+ _zstd zstd.Decoder
+ _out Buf
+ _mode Mode
+ _limit,_received uint
+ _tail word
 
-// A Z_SYNC_FLUSH boundary is byte-aligned. Seed the next raw DEFLATE stream
-// with a nonfinal stored block containing the previous window. The QQ inflater
-// can then resolve cross-packet distances without retaining an entire session.
-pkg Stream.push(chunk str,limit uint=_MAX_IN) ?Buf!badgateway uses alloc:
- _wire.len-_base+chunk.len<=limit else badgateway
- _wire.push(chunk)
- if _window_size==0&&_wire.len>=2: _window_size=_window(_wire)?
- str.ends_with(_wire.as_str()[_base..],_FLUSH) else return none
- offset=if _base==0: 2 else: _base-_history-5
- // Complete only this decode with a final empty stored block.
- _wire.push("\x01\x00\x00\xff\xff")
- _out.push("\x00\x00\x00\x00\x00")
- gzip.inflate_into(_wire.as_str()[offset..],&_out,limit+_history) !_: fail badgateway
- first=5+_history
- _out.len>first else badgateway
- raw=str.buf_from(_out.as_str()[first..])
- _history=_out.len-5
- _history min=_window_size
- // Swap staging buffers to reuse the decoded tail directly as the next dictionary.
- if _wire.cap>_RETAIN: _=_wire.take()
- _wire.clear()
- if _out.cap>_RETAIN:
-  _wire.push(_out.as_str()[_out.len-_history-5..])
-  _=_out.take()
- else:
-  spare=_wire.take()
-  next=_out.take()
-  drop_val(&_wire)
-  drop_val(&_out)
-  _wire=next
-  _out=spare
- _base=_wire.len
- start=_base-_history-5
- _wire[start]=0
- bytes.write_u16_le(_wire[..],start+1,_history)
- bytes.write_u16_le(_wire[..],start+3,_history^0xffff)
- raw
+pkg stream(mode Mode,limit uint=_MAX_IN) Stream:
+ .{_mode=mode _limit=limit _deflate=deflate.inflater(limit) _zstd=zstd.decoder(limit,_MAX_IN)}
 
-// Discord's per-packet compression uses independent RFC 1950 streams.
-pkg inflate(wire str) Buf!badgateway uses alloc:
- wire.len>=6 else badgateway
- _=_window(wire)?
- end=wire.len-4
- raw=gzip.inflate_str(wire[2..end],_MAX_IN) !_: fail badgateway
- a=1
- b=0
- for ch in raw:
-  a+=ch
-  b+=a
- (b%65521)<<16|a%65521==bytes.read_u32_be(wire,end) else badgateway
- raw
+pkg Stream.push(chunk str) ?Buf!badgateway uses alloc:
+ chunk.len<=_limit-_received else badgateway
+ match _mode:
+  .plain: fail badgateway
+  .zstd:
+   // Discord flushes blocks at WebSocket message boundaries without ending the frame.
+   _zstd.write(chunk,&_out) !_: fail badgateway
+   _zstd.reset_budget()
+  .zlib:
+   _deflate.write(chunk,&_out) !_: fail badgateway
+   _received+=chunk.len
+   // The four-byte sync flush can itself span WebSocket messages.
+   start=if chunk.len>4: chunk.len-4 else: 0
+   for b in chunk[start..]: _tail=(_tail<<8)|(b as word)
+   if _received<4||_tail!=0xffff: return none
+   _tail=0
+   _received=0
+   _deflate.reset_budget()
+  .payload:
+   _deflate.write(chunk,&_out) !_: fail badgateway
+   _deflate.finish(&_out) !_: fail badgateway
+ _out.len>0 else badgateway
+ _out.take()
 
 test "dispatch packet retains wire data without narrowing IDs":
  raw="{\"d\":{\"id\":\"18446744073709551615\"},\"s\":72,\"t\":\"NEW_EVENT_2\",\"op\":0,\"extra\":true}"
@@ -155,31 +128,57 @@ test "entire serialized command must fit 4096 bytes":
 
 test "payload compression validates framing, deflate and Adler-32":
  wire="\x78\x9c\xab\x56\xca\x2f\x50\xb2\x32\x34\xac\x05\x00\x0e\x19\x02\xb8"
- decoded=inflate(wire)?
- assert(decoded.as_str()=="{\"op\":11}")
+ decoder=stream(Mode.payload)
+ for _..2:
+  decoded=decoder.push(wire)? else fail missing
+  assert(decoded.as_str()=="{\"op\":11}")
  for bad in ["","abcdef",wire[..wire.len-1],"\x78\x9c\xab\x56\xca\x2f\x50\xb2\x32\x34\xac\x05\x00\x0e\x19\x02\x30","\x78\x9c\x58\x58\x58\x58\x0e\x19\x02\xb8"]:
   rejected=false
-  _=inflate(bad) !badgateway: rejected=true
+  fresh=stream(Mode.payload)
+  _=fresh.push(bad) !badgateway: rejected=true
   assert(rejected)
 
 test "zlib-stream joins split flushes, retains the DEFLATE window and bounds each packet":
  // One zlib.compressobj, Z_SYNC_FLUSH between values. The second uses a prior distance.
  a="\x78\x9c\xec\xc1\xc9\x09\xc0\x20\x00\x00\xb0\x89\x1c\xc2\x51\x04\x05\x8b\x0f\xf1\x7a\x74\x7b\x07\x31\x49\x8c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x2b\xc6\xe9\xad\xa5\xb0\x6a\x9a\x25\x87\xfa\xad\xdd\xe7\x7f\x01\x00\x00\xff\xff"
  b="\xc2\x2a\x08\x00\x00\x00\xff\xff"
- decoder Stream
+ decoder=stream(Mode.zlib)
  assert(decoder.push(a[..1])?==none)
  assert(decoder.push(a[1..a.len-2])?==none)
  first=decoder.push(a[a.len-2..])? else fail missing
- assert(first.len==33021&&decoder._history==32768)
+ assert(first.len==33021)
  for _..4:
   part=decoder.push(b)? else fail missing
   assert(part.as_str()=="quokka-shared-history")
  for raw in [b,"bad\x00\x00\xff\xff","\x78\x9c\x07\x00\x00\xff\xff","\x78\x9c\x03\x00\x00\x00\xff\xff"]:
-  fresh Stream
+  fresh=stream(Mode.zlib)
   _=fresh.push(raw) !badgateway: continue
   assert(false)
  rejected=0
  for n in [a.len-1,1024]:
-  fresh Stream
-  _=fresh.push(a,n) !badgateway: rejected++
+  fresh=stream(Mode.zlib,n)
+  assert(fresh.push(a[..1])?==none)
+  _=fresh.push(a[1..]) !badgateway: rejected++
  assert(rejected==2)
+
+test "zstd-stream preserves the frame across messages and resets the output budget":
+ // One frame with a flushed block per event. The second refers back to the first.
+ a="\x28\xb5\x2f\xfd\x00\x58\x18\x01\x00{\"op\":0,\"s\":1,\"t\":\"EXAMPLE\",\"d\":{}}"
+ b="\x4c\x00\x00\x08\x32\x02\x00\x40\x11\xc3\x29\x20"
+ decoder=stream(Mode.zstd,a.len)
+ first=decoder.push(a)? else fail missing
+ second=decoder.push(b)? else fail missing
+ assert(parse(first)?.sequence==1&&parse(second)?.sequence==2)
+ fresh=stream(Mode.zstd)
+ rejected=false
+ _=fresh.push(b) !badgateway: rejected=true
+ assert(rejected)
+ wire=str.buf_new()
+ writer=zstd.encoder()
+ plain=str.repeat("a",4096)
+ writer.write(plain,&wire)
+ writer.flush(&wire)
+ assert(wire.len<plain.len)
+ short=stream(Mode.zstd,plain.len-1)
+ _=short.push(wire) !badgateway: return
+ assert(false)

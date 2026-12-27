@@ -8,10 +8,10 @@ The same command handler works over Discord’s Gateway or on your own [HTTP ser
 
 ## Getting started
 
-Install [qq 0.8.20](https://github.com/qq-core/qq/releases/tag/v0.8.20). If you’re starting a new project, run `qq init mybot` and `cd mybot`. Then add qqcord.
+Install [qq 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21). If you’re starting a new project, run `qq init mybot` and `cd mybot`. Then add qqcord.
 
 ```sh
-qq add github.com/a1eksis/qqcord@v0.2.1
+qq add github.com/a1eksis/qqcord@v0.3.0
 ```
 
 ### Your first command

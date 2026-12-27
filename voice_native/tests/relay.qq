@@ -36,7 +36,7 @@ open(listener int) Relay!net uses io net alloc:
   poll.add(fd as int,net.POLL_IN)
   Relay{fd as int,bytes.read_u16_be(addr[..],2),poll}
 
-Relay.close() uses alloc io:
+Relay.close() uses alloc io sync:
  _poll.close()
  _=close_fd(_fd as uint)
 

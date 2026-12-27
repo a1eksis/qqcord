@@ -1,4 +1,4 @@
-/// Indexed PNG adapter for QQ 0.8.20's grayscale decoder.
+/// Indexed PNG adapter for QQ's grayscale decoder.
 import std/bytes
 import std/gzip
 import std/png
