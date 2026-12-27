@@ -1,4 +1,4 @@
-# qqcord 0.3.1 for qq 0.8.21
+# qqcord 0.3.2 for qq 0.8.21
 
 Discord v10 bots and signed interactions. Import `qqcord/<module>` from an application. The core uses `alloc io net sync` and needs no unsafe grants or other packages. Only the optional `voice_native` driver needs `extern`, `trust` and `mem` grants and Discord’s libdave.
 
@@ -7,7 +7,7 @@ Discord v10 bots and signed interactions. Import `qqcord/<module>` from an appli
 ```sh
 qq init mybot
 cd mybot
-qq add github.com/a1eksis/qqcord@v0.3.1
+qq add github.com/a1eksis/qqcord@v0.3.2
 qq sync --locked
 qq pkg-verify
 qq info --json qqcord
@@ -17,7 +17,7 @@ Filter the `sigs` array by prefix, for example `routes.create_message(` or `rest
 
 ## Start a bot
 
-Copy [examples/app.qq](https://raw.githubusercontent.com/a1eksis/qqcord/v0.3.1/examples/app.qq) to `src/main.qq` in a new project. Change `import src/` to `import qqcord/`. In an existing bot, reuse the command definitions and handler. Build with `qq build -t native --release -o bot`.
+Copy [examples/app.qq](https://raw.githubusercontent.com/a1eksis/qqcord/v0.3.2/examples/app.qq) to `src/main.qq` in a new project. Change `import src/` to `import qqcord/`. In an existing bot, reuse the command definitions and handler. Build with `qq build -t native --release -o bot`.
 
 - Set `DISCORD_TOKEN` and `DISCORD_GUILD_ID`. Run `./bot invite`, open the URL, then run `./bot check`.
 - Register one guild command with `./bot register ping`, all starter commands with `./bot register` or a global command with `./bot register --global ping`. Startup never registers commands.
