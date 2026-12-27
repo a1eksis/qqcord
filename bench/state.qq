@@ -127,6 +127,20 @@ _members(n uint)!badevent uses alloc io:
  c.apply("GUILD_DELETE",delete)?
  assert(c.member(_GUILD,key)==none)
 
+_voice(n uint)!badevent uses alloc io:
+ c=state.cache()
+ _seed(&c,3)?
+ data=vec.with_cap<Buf>(8192)
+ for round..3:
+  for i..4096:
+   doc=f"{{\"guild_id\":\"{_GUILD}\",\"user_id\":\"{4*_BASE+i}\",\"channel_id\":\"{2*_BASE+round}\",\"mute\":false}}"
+   if round==2: c.apply("VOICE_STATE_UPDATE",doc)?
+   else: data.push(doc)
+ start=os.now_ns()
+ for i..n: c.apply("VOICE_STATE_UPDATE",data[i%data.len].as_str())?
+ _report("voice_update",os.now_ns()-start,n,0)
+ for i..4096: assert(c.voice_state(_GUILD,f"{4*_BASE+i}")==data[4096+i].as_str())
+
 struct _Event: name str,body Buf
 
 _mix(n uint,burst bool)!badevent uses alloc io:
@@ -171,14 +185,15 @@ _mix(n uint,burst bool)!badevent uses alloc io:
 
 main()!badevent|usage uses alloc io:
  mode=os.arg_at(1)??"mix"
- fallback=if mode=="guilds": "2048" elif mode=="burst": "1048576" else: "1000000"
+ fallback=if mode=="guilds": "2048" elif mode in "burst","voice": "1048576" else: "1000000"
  n=str.parse_u64_strict(os.arg_at(2)??fallback) !_: fail usage
  if mode=="guilds": 1<=n<=32768 else usage
- elif mode=="burst": 8192<=n<=100000000&&n%8192==0 else usage
+ elif mode in "burst","voice": 8192<=n<=100000000&&n%8192==0 else usage
  elif mode=="members": 1000<=n<=1000000&&n%1000==0 else usage
  else: 8<=n<=100000000&&n%8==0 else usage
  match mode:
   "mix"|"burst": _mix(n,mode=="burst")?
+  "voice": _voice(n)?
   "members": _members(n)?
   "guilds": _guilds(n)?
   "hot":

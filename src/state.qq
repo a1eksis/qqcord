@@ -21,7 +21,7 @@ struct _VoiceUpdate: guild_id,user_id,channel_id str
 struct _Parent: id uint
 struct _Guild:
  raw Buf
- members,presences,voices OwnedStrMap<Buf>
+ members,presences,voices OwnedStrMap<data.Row>
  // IDs are local to this guild. A nonzero value is a thread’s parent ID.
  channels OwnedStrMap<_Parent>
  count_at,total uint
@@ -32,7 +32,7 @@ struct _Guild:
 struct _Message: prev,next uint,raw Buf
 struct _Channel:
  guild,raw Buf
- members OwnedStrMap<Buf>
+ members OwnedStrMap<data.Row>
  messages map.Map<uint,_Message>
  first,last,latest_at uint
 
@@ -61,18 +61,15 @@ Cache.channel(id str) ?str:
 
 Cache.member(guild_id,user_id str) ?str:
  g=_guilds.get_ref(guild_id)?
- user=g.members.get_ref(user_id)?
- user.as_str()
+ g.members.get_ref(user_id)?.raw.as_str()
 
 Cache.voice_state(guild_id,user_id str) ?str:
  g=_guilds.get_ref(guild_id)?
- voice=g.voices.get_ref(user_id)?
- voice.as_str()
+ g.voices.get_ref(user_id)?.raw.as_str()
 
 Cache.presence(guild_id,user_id str) ?str:
  g=_guilds.get_ref(guild_id)?
- p=g.presences.get_ref(user_id)?
- p.as_str()
+ g.presences.get_ref(user_id)?.raw.as_str()
 
 /// Forget a cached presence without removing its member or voice state.
 Cache.remove_presence(guild_id,user_id str) bool uses alloc:
@@ -99,8 +96,7 @@ Cache.remove_emoji(guild_id,emoji_id str) bool!badevent uses alloc:
 
 Cache.thread_member(thread_id,user_id str) ?str:
  thread=_channels.get_ref(thread_id)?
- m=thread.members.get_ref(user_id)?
- m.as_str()
+ thread.members.get_ref(user_id)?.raw.as_str()
 
 Cache.message(channel_id,message_id str) ?str:
  ch=_channels.get_ref(channel_id)?
@@ -132,8 +128,7 @@ Cache.color(guild_id,user_id str) uint!missing|badpermissions uses alloc:
  perms.color(g,m)?
 
 _Guild.replace(next Buf) uses alloc:
- raw.close()
- raw=next
+ data.replace_raw(self,next)
  count_at=0
 
 // A guild's roles and expressions can dwarf a member event. Keep the counter at the end.
@@ -162,17 +157,16 @@ _Guild.member_event(event,doc,user,id str)!badevent uses alloc:
    if inserted&&event=="GUILD_MEMBER_ADD": count(true)?
   "PRESENCE_UPDATE":
    _=data.set(&presences,id,doc)?
-   if prior=members.get_ref(id):
+   if prior=members.get_mut(id):
     changes=json.obj_iter(user)
     _=changes.next()
     if changes.next()==none: return
-    full=data.merge(json.obj_get(prior.as_str(),"user")??"{}",user)?
-    patched=data.field(prior.as_str(),"user",full)?
-    members.set(id,patched)
+    full=data.merge(json.obj_get(prior.raw,"user")??"{}",user)?
+    data.replace_raw(prior,data.field(prior.raw,"user",full)?)
    elif json.obj_get(doc,"status")!="\"offline\"":
     partial=json.object()
     partial.add_raw("user",user)
-    members.set(id,partial.into_buf())
+    members.set(id,.{partial.into_buf()})
   _: {}
 
 _Guild.update(event,doc str)!badevent uses alloc:
@@ -263,7 +257,7 @@ _Channel.install(gid,doc,me,reported str,parent uint)!badevent uses alloc:
  if member=json.obj_get(doc,"member"):
   if member!="null":
    who=wire.field(member,"user_id")??me
-   if who!="": members.set(who,str.buf_from(member))
+   if who!="": members.set(who,.{str.buf_from(member)})
 
 _discard(gid str,guilds const *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,keep const *OwnedStrMap<_Parent>):
  if old=guilds.get_ref(gid):
@@ -299,8 +293,7 @@ Cache._create(doc str)!badevent uses alloc:
  _guilds.set(gid,g)
 
 _Channel.replace(next Buf) uses alloc:
- raw.close()
- raw=next
+ data.replace_raw(self,next)
  latest_at=0
 
 _Channel.latest(mid str)!badevent uses alloc:
@@ -329,11 +322,6 @@ _numeric(text str) uint!badevent:
  id=wire.unquote(text) else badevent
  snowflake.parse(id) !_: fail badevent
 
-_Message.update(doc str)!badevent uses alloc:
- merged=data.merge(raw,doc)?
- raw.close()
- raw=merged
-
 _Channel.record(event,doc,mid str,limit uint)!badevent uses alloc:
  if event=="MESSAGE_DELETE_BULK":
   ids Vec<uint>
@@ -346,7 +334,7 @@ _Channel.record(event,doc,mid str,limit uint)!badevent uses alloc:
  if event=="MESSAGE_DELETE":
   _=erase(id)
   return
- if old=messages.get_mut(id): return old.update(doc)?
+ if old=messages.get_mut(id): return data.replace_raw(old,data.merge(old.raw,doc)?)
  if event!="MESSAGE_CREATE": return
  payload=if messages.len==limit: erase(first) else: str.buf_new()
  // Reuse an evicted buffer of similar size without retaining outlier payloads.
@@ -373,7 +361,7 @@ _Channel.thread_update(doc,me str)!badevent uses alloc:
  _=data.set(&members,id,doc)?
  if id==me&&raw.len>0:
   merged=members.get_ref(id) else badevent
-  next=data.field(raw,"member",merged.as_str())?
+  next=data.field(raw,"member",merged.raw)?
   replace(next)
 
 _Channel.remove_user(id,me str)!badevent uses alloc:
@@ -810,7 +798,8 @@ test "patches retain nested identity, roles, voice flags and the current user":
  assert(wire.user(c.member("1","8")?)=="8")
  c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"7\",\"channel_id\":\"10\",\"mute\":true}")?
  c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"1\",\"user_id\":\"7\",\"channel_id\":\"20\"}")?
- assert(json.obj_get(c.voice_state("1","7")?,"mute")=="true")
+ voice=c.voice_state("1","7")?
+ assert(json.obj_get(voice,"mute")=="true"&&json.obj_get(voice,"channel_id")=="\"20\"")
 
 test "guild indexes isolate shards, retain messages across refresh and release deleted channels":
  c=cache(4)

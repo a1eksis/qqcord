@@ -1,6 +1,6 @@
 # Throughput and memory
 
-These are local replays on an Apple M5 Max running macOS arm64. Each value is the median **nanoseconds per item** from six fresh native release processes. Lower is faster. All three builds use the same [cache](../bench/state.qq) and [Gateway](../bench/gateway.qq) workloads. Each launch order runs once.
+These are local replays on an Apple M5 Max running macOS arm64. Each value in the table is the median **nanoseconds per item** from six fresh native release processes. Lower is faster. All three builds use the same [cache](../bench/state.qq) and [Gateway](../bench/gateway.qq) workloads. Each launch order runs once.
 
 | Workload | Items | qqcord 0.2.1 / QQ 0.8.20 | qqcord 0.2.1 / QQ 0.8.21 | qqcord 0.3.0 / QQ 0.8.21 |
 | --- | ---: | ---: | ---: | ---: |
@@ -17,9 +17,16 @@ Gateway workers publish the number of bytes released by the handler queue. The s
 
 [Earlier runs](https://github.com/a1eksis/qqcord/blob/v0.1.0/docs/performance.md) include eight shards, guild removal and burst traffic.
 
+## Updating an existing voice state
+
+With QQ 0.8.21, replacing the cached buffer in the existing map slot reduced the median from 235.15 to 224.09 ns per update. Mixed cache churn measured 155.88 and 155.70 ns per event. Both builds used about 6 MB of peak resident memory during the voice replay.
+
+These are eight runs per build on the same Mac, rotating launch order. To compare [0.3.0](https://github.com/a1eksis/qqcord/tree/v0.3.0) with 0.3.1, use the same [benchmark file](../bench/state.qq) in both checkouts. Run each with `voice 2097152` and `mix 2097152`.
+
 ## What the benchmarks exercise
 
 - [State](../bench/state.qq) uses prebuilt Gateway data objects. The mixed loop rotates through 1,024 users and 64 channels. It adds a member, updates presence, connects voice, creates, edits and deletes a message, disconnects voice and removes the member. It checks the resulting removals. Each user leaves before the next joins. The memory figures measure churn. Long-lived large guilds require memory for each retained object.
+- Voice replay starts 4,096 cached users in a third channel, then moves each user between two channels. It checks every final record. The timed loop excludes the initial joins and sends no audio.
 - Burst replay uses the same eight event kinds, grouped by kind. All 1,024 members coexist before removals. Each channel retains 16 messages until the delete batch. Both mixed runs start with a populated channel index and check the final member count and last message ID.
 - The hot channel cycles through 8,192 distinct IDs. Each new arrival evicts the oldest entry after the configured window fills. It checks the newest and evicted messages and the channel’s last message ID. Lookups and eviction use an ID index and linked ordering, so retaining more history primarily affects memory.
 - The guild loop seeds READY placeholders before timing, applies a snapshot per guild and removes each guild using an ID-only payload. Guild-local channel indexes avoid sweeping all shards or all channels during removal.
@@ -35,6 +42,7 @@ qq build --release -t native -o build/gateway bench/gateway.qq
 build/state mix 1000000
 build/state mix 10000000
 build/state burst 1048576
+build/state voice 2097152
 build/state hot 1000000 64
 build/state hot 1000000 4096
 build/state guilds 2048
@@ -54,6 +62,12 @@ build/gateway-profile 10000000 1 &
 pid=$!
 sample "$pid" 2 1 -file build/gateway.sample
 wait "$pid"
+```
+
+For allocation counts, set `QQ_SRC` to a [QQ 0.8.21 source checkout](https://github.com/qq-core/qq/tree/v0.8.21/bench/qq_profile). The profiler runs a separate diagnostic build. Requested bytes include reallocations and differ from peak resident memory.
+
+```sh
+python3 "$QQ_SRC/bench/qq_profile/run.py" --qq "$(command -v qq)" --allocations bench/state.qq voice 8192
 ```
 
 For a real bot, select only needed [intents](gateway.md), keep [message retention](state.md) bounded, and measure handler latency and queue pressure. Use [shards](sharding.md) for separate guild populations. One guild's traffic stays on its assigned shard. Schedule database work outside hot callbacks and give each REST worker its own [client fork](rest.md).

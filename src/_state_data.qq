@@ -102,7 +102,7 @@ pkg merge(before,delta str,guild bool=false,nested bool=true) Buf!badevent uses 
    raw,value=pair
    name=fields.name(raw,&key) else badevent
    if delta_value=patch.get(name):
-    if nested&&value[0]=='{'&&delta_value[0]=='{'&&(name in "user","author","member","thread_metadata"):
+    if nested&&value[0]=='{'&&delta_value[0]=='{'&&(name in "user","author","member","thread_metadata")&&value!=delta_value:
      child=merge(value,delta_value,nested=false)?
      out.add_raw(name,child)
     else: out.add_raw(name,delta_value)
@@ -149,15 +149,20 @@ pkg edit(raw,section,id,value str) Buf!badevent uses alloc:
  if !found&&value!="": out.add_raw(value)
  field(raw,section,out.finish())?
 
+// Replace the buffer through the existing map slot without hashing the ID again.
+pkg struct Row: raw Buf
+
+pkg replace_raw<T>(row *T,next Buf) uses alloc:
+ drop_val(&row.raw)
+ row.raw=next
+
 // Every stored row is a nonempty JSON object. The empty slot marks a new ID.
-pkg set(map *OwnedStrMap<Buf>,key,value str) bool!badevent uses alloc:
- row=map.get_or_put(key,str.buf_new())
- if row.len==0:
-  row.push(value)
+pkg set(map *OwnedStrMap<Row>,key,value str) bool!badevent uses alloc:
+ row=map.get_or_put(key,.{})
+ if row.raw.len==0:
+  row.raw.push(value)
   return true
- if row.as_str()!=value:
-  next=merge(row.as_str(),value)?
-  map.set(key,next)
+ if row.raw!=value: replace_raw(row,merge(row.raw,value)?)
  false
 
 // Array iterators already validated each row, so stop at the first matching key.
@@ -173,12 +178,12 @@ _row_id(entry str,voice bool=false) ?str uses alloc:
  user=_first(entry,"user")?
  wire.id(_first(user,"id")?)
 
-pkg load(map *OwnedStrMap<Buf>,arr str,voice bool=false)!badevent uses alloc:
+pkg load(map *OwnedStrMap<Row>,arr str,voice bool=false)!badevent uses alloc:
  if arr=="": return
  it=json.arr_iter(arr)
  while entry=it.next():
   id=_row_id(entry,voice) else badevent
-  map.set(id,str.buf_from(entry))
+  map.set(id,.{str.buf_from(entry)})
  it.ok() else badevent
 
 pkg chunk(arr str) Vec<(str,str)>!badevent uses alloc:
@@ -204,8 +209,18 @@ test "patches retain omitted values, replace nulls and preserve escaped names":
 test "member rows use the first decoded keys and reject invalid suffixes":
  rows=chunk("[{\"nick\":null,\"\\u0075ser\":{\"\\u0069d\":\"7\",\"id\":\"8\"},\"user\":{\"id\":\"9\"}}]")?
  assert(rows.len==1&&rows[0].0=="7")
- voices OwnedStrMap<Buf>
+ voices OwnedStrMap<Row>
  load(&voices,"[{\"mute\":true,\"user_\\u0069d\":\"7\"}]",true)?
  assert(voices.has("7"))
  _=chunk("[{\"user\":{\"id\":\"7\"},bad}]") !badevent: return
  assert(false)
+
+test "failed row merges preserve the previous buffer":
+ rows OwnedStrMap<Row>
+ before="{\"nick\":\"active\",\"roles\":[]}"
+ assert(set(&rows,"7",before)?)
+ rejected=false
+ _=set(&rows,"7","{\"nick\":null,}") !badevent: rejected=true
+ assert(rejected&&rows.get_ref("7")?.raw.as_str()==before)
+ assert(!set(&rows,"7","{\"nick\":null}")?)
+ assert(rows.get_ref("7")?.raw.as_str()=="{\"nick\":null,\"roles\":[]}")
