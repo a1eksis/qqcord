@@ -1,41 +1,29 @@
 # qqcord
 
-> Build Discord v10 bots in qq 0.8.21. One handler serves Gateway or signed HTTP interactions. The core has no package dependencies or unsafe grants. Voice media uses a separate native driver.
+Discord v10 bots and signed interactions. qqcord 0.3.1 was tested with qq 0.8.21.
 
-Install with `qq add github.com/a1eksis/qqcord@v0.3.1`. Consumers import `qqcord/<module>`. In this repository the examples import `src/<module>`. From an installed project, filter `sigs` in `qq info qqcord --json` by module or operation name. In a qqcord checkout, use `qq doc --compact --all src/interactions.qq` for signatures and `qq run -t native tools/check.qq -- show create_message` for a Discord operation or schema.
+Start with [ai.txt](ai.txt) for installation, imports, ownership and offline tests. Import `qqcord/<module>`. After `qq sync`, run `qq info --json qqcord` for signatures. In a checkout, use `qq doc --compact --all src/gateway.qq`.
 
-## First task
+## Build a bot
 
-- [Offline command test, install steps and ownership rules](https://raw.githubusercontent.com/a1eksis/qqcord/main/ai.txt)
-- [Build a self-hosted bot or add qqcord to an existing project](https://raw.githubusercontent.com/a1eksis/qqcord/main/README.md)
-- [Runnable ping, button and echo starter](https://raw.githubusercontent.com/a1eksis/qqcord/v0.3.1/examples/app.qq)
-- [QQ syntax, effects and tooling](https://raw.githubusercontent.com/qq-core/qq/v0.8.21/llms.txt)
+- [Register a slash command](README.md)
+- [Run the ping, button and echo starter](examples/app.qq)
+- [Verify HTTP callbacks and answer interactions](docs/interactions.md)
+- [Send messages, edit nullable fields and upload files](docs/rest.md)
+- [Create install links and request OAuth2 tokens](docs/oauth2.md)
+- [Format mentions, emoji and timestamps](docs/format.md)
+- [Resolve avatars and attachments](docs/cdn.md)
 
-## Build a feature
+## Run and verify
 
-- [HTTP requests, optional parameters, nullable edits, typed results, uploads and retries](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/rest.md)
-- [Commands, components, modals, signed interactions and webhooks](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/interactions.md)
-- [Installation links and OAuth2 flows](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/oauth2.md)
-- [Mentions, timestamps, emoji and content formatting](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/format.md)
-- [CDN URLs, avatars and signed files](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/cdn.md)
-
-## Run a bot
-
-- [Gateway events, intents, reconnects and compression](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/gateway.md)
-- [Route events to listeners](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/events.md)
-- [Shard planning, concurrency and worker lifecycle](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/sharding.md)
-- [Per-shard state, member permissions and message retention](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/state.md)
-- [Persist application data and cursors](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/storage.md)
-- [Voice v8, UDP and encrypted Opus](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/voice.md)
-
-## Verify a change
-
-- [Offline checks, live programs and their effects](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/testing.md)
-- [API inventory and pinned reference revisions](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/coverage.md)
-- [Discord developer reference](https://docs.discord.com/llms.txt)
-
-## Optional
-
-- [Find a QQ equivalent for a DiscordGo function](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/discordgo.md)
-- [Replay workloads and performance measurements](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/performance.md)
-- [QQ limitations and upgrade criteria](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/limitations.md)
+- [Choose intents and reconnect](docs/gateway.md)
+- [Dispatch events to listeners](docs/events.md)
+- [Run multiple shards](docs/sharding.md)
+- [Cache messages and resolve permissions](docs/state.md)
+- [Persist cursors and settings](docs/storage.md)
+- [Join encrypted voice](docs/voice.md)
+- [Run tests](docs/testing.md)
+- [Measure throughput](docs/performance.md)
+- [Check API coverage](docs/coverage.md)
+- [Map DiscordGo calls](docs/discordgo.md)
+- [Check QQ limitations](docs/limitations.md)

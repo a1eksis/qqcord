@@ -1,10 +1,8 @@
 # qqcord 0.3.1 for qq 0.8.21
 
-Discord v10 bots and signed interactions. Core effects are `alloc io net sync`. No unsafe grants or other packages.
+Discord v10 bots and signed interactions. Import `qqcord/<module>` from an application. The core uses `alloc io net sync` and needs no unsafe grants or other packages. Only the optional `voice_native` driver needs `extern`, `trust` and `mem` grants and Discord’s libdave.
 
-## Test a command without a Discord account
-
-Run in a new directory or skip the first two commands in an existing QQ project.
+## Install and look up a call
 
 ```sh
 qq init mybot
@@ -12,42 +10,125 @@ cd mybot
 qq add github.com/a1eksis/qqcord@v0.3.1
 qq sync --locked
 qq pkg-verify
+qq info --json qqcord
 ```
 
-Save as `src/ping_test.qq`. Run `qq test -t interp --strict-borrows src/ping_test.qq`. Expect one pass.
+Filter the `sigs` array by prefix, for example `routes.create_message(` or `rest.Client.request(`. In a qqcord checkout, use `qq doc --compact --all src/interactions.qq` for declarations and `qq run -t native tools/check.qq -- show create_message` for the Discord request and response schemas.
+
+## Start a bot
+
+Copy [examples/app.qq](https://raw.githubusercontent.com/a1eksis/qqcord/v0.3.1/examples/app.qq) to `src/main.qq` in a new project. Change `import src/` to `import qqcord/`. In an existing bot, reuse the command definitions and handler. Build with `qq build -t native --release -o bot`.
+
+- Set `DISCORD_TOKEN` and `DISCORD_GUILD_ID`. Run `./bot invite`, open the URL, then run `./bot check`.
+- Register one guild command with `./bot register ping`, all starter commands with `./bot register` or a global command with `./bot register --global ping`. Startup never registers commands.
+- Run `./bot` for the Gateway. For signed HTTP callbacks, set `DISCORD_PUBLIC_KEY`, run `./bot http` and expose `POST /interactions` over HTTPS. Set the Interactions Endpoint URL only for HTTP delivery.
+
+## Modules
+
+- `app` runs the starter CLI and dispatches the same handler on both transports.
+- `commands` builds and validates command trees, options and choices.
+- `interactions` parses commands, buttons and forms and creates callback responses.
+- `components` builds message and modal controls.
+- `server` verifies signatures and handles HTTP interactions and webhook events.
+- `lib` re-exports common HTTP, parameter and message helpers.
+- `rest` provides pooled clients, requests, response checks and typed decoding.
+- `routes` binds each generated REST operation by its snake_case name, such as `list_messages`.
+- `route` describes a bound endpoint, authorization and rate-limit key.
+- `params` encodes JSON bodies and query strings and projects response fields.
+- `limits` tracks Discord rate-limit buckets and shared cooldowns.
+- `upload` builds multipart bodies and attachments.
+- `messages` builds message content, edits and embeds.
+- `format` formats mentions, emoji and timestamps.
+- `cdn` builds image URLs and reads attachment metadata.
+- `oauth2` builds install links and token requests.
+- `gateway` opens a shard, delivers events and sends commands.
+- `intents` defines event subscription masks.
+- `events` dispatches named and wildcard listeners in registration order.
+- `shards` plans workers and coordinates Identify calls.
+- `state` caches live guilds, members, channels, messages and voice states.
+- `permissions` resolves role and channel permissions.
+- `storage` persists app data, settings and cursors.
+- `snowflake` validates IDs and converts timestamps and pagination cursors.
+- `locale` looks up Discord locale names.
+- `voice` handles Voice Gateway v8 and encrypted Opus with a media driver.
+- `voice_native/lib` supplies the optional UDP and libdave driver.
+
+## Ownership and defaults
+
+- Use only the intents you need. Enable privileged intents in the Developer Portal as well as in the Gateway configuration.
+- A Gateway handler owns the event. `name()`, `data()` and `raw()` borrow it. Return `true` to continue or `false` to stop. Move the event to a bounded queue for slow work.
+- Apply dispatches in order to one cache per shard, including `READY`. Message retention defaults to zero. Copy a lookup with `str.buf_from` before the next mutation. Rebuild live state from Discord on a fresh session.
+- A shard factory runs on the caller’s thread. Its result moves to a worker and must be `Send`. Returning `false` from a shard handler stops the group. Keep thread-bound voice handles on their owning thread.
+- Use one REST client per worker. `client.fork()` shares rate limits and gives the worker its own pool. Check the HTTP status with `rest.check(&resp)?` or `rest.decode<T>(&resp)?`.
+- A projected `str` borrows unescaped JSON. Keep the response or event alive. Use `Buf` to own text or decode escapes. Passing the response to `rest.expect` consumes it.
+- Pass decimal string IDs and decoded path segments. A route borrows its arguments. Log `r.pattern` when a path contains tokens.
+- Use `type_`, `uses_` and `errors_` for the wire keys `type`, `uses` and `_errors`. Optional `none` omits a field. In a JSON body, a present `? ?T` with an absent inner value writes `null`. A query skips both.
+- `messages.draft` suppresses mentions by default. Add fields before `finish()`. Pass files to `client.request`. Raw JSON uses the mention policy you supply.
+- Acknowledge an interaction once within three seconds. Return `ix.deferred(ephemeral=true)` for slow work. Return an empty buffer only after a separate callback. Verify the original HTTP body before parsing it.
+
+## Offline recipes
+
+Save each block in its own file under `tests/`. Run `qq check tests/*.qq` and `qq test -t interp --strict-borrows tests`. These three tests need no Discord account.
+
+### Match a command and reply privately
 
 ```qq
 import qqcord/commands
 import qqcord/interactions as ix
+import std/json
+
+handle(x ix.Interaction) Buf uses alloc:
+ if x.kind==ix.COMMAND&&x.name=="ping": return ix.reply("Pong!",ephemeral=true)
+ ix.reply("Unknown command.",ephemeral=true)
 
 test "private ping command":
  body=commands.slash("ping","Check the bot")?
  command=commands.validate(body)?
  x=ix.parse("{\"type\":2,\"id\":\"1\",\"application_id\":\"2\",\"token\":\"test\",\"data\":{\"name\":\"ping\"}}")?
- assert(x.kind==ix.COMMAND&&x.name==command.name.as_str())
- reply=ix.reply("Pong!",ephemeral=true)
- assert(ix.valid_response(x.kind,reply))
+ assert(x.name==command.name.as_str())
+ reply=handle(x)
+ data=json.obj_get(reply,"data")?
+ assert(ix.valid_response(ix.COMMAND,reply))
+ assert(json.obj_get(data,"content")=="\"Pong!\""&&json.obj_get(data,"flags")=="64")
 ```
 
-## Find the installed API
+### Clear one field without touching another
 
-`qq info qqcord --json` returns `sigs`, the installed signatures with effects and errors. Filter by prefix such as `routes.create_message(` or `rest.Client.request(`. For a single lookup, run `qq info qqcord | grep -F 'routes.create_message('`. Prefer public modules like `gateway` over names beginning with `_`.
+```qq
+import qqcord/lib as discord
 
-## Run the starter
+struct Edit: nick ? ?Buf,mute ?bool
 
-In a new project, copy [examples/app.qq](https://raw.githubusercontent.com/a1eksis/qqcord/v0.3.1/examples/app.qq) to `src/main.qq`. In an existing app, merge the command definitions and handler into your entry point. Replace `import src/` with `import qqcord/`. Build with `qq build -t native --release -o bot`.
+clear_nickname() Buf!badjson uses alloc:
+ empty ?Buf=none
+ discord.body(Edit{nick=empty})?
 
-- Gateway uses `DISCORD_TOKEN` and discovers the application ID. Set `DISCORD_GUILD_ID` for guild registration. Run `./bot invite`, open the URL, then run `./bot check`.
-- Run `./bot register` to upsert the starter commands in the guild. Run `./bot`, then try `/ping` and `/echo`. Startup never registers commands. Use `./bot register ping` for one command or `./bot register --global ping` for a global command.
-- For HTTP delivery use `./bot http` with `DISCORD_PUBLIC_KEY`. Expose `POST /interactions` over HTTPS. Preserve the signed bytes. Set the Interactions Endpoint URL only for HTTP delivery.
+test "omit mute and clear nick":
+ body=clear_nickname()?
+ assert(body=="{\"nick\":null}")
+ patch=discord.project<Edit>(body)?
+ assert(patch.mute==none&&patch.nick!=none&&patch.nick?==none)
+```
 
-## Implementation rules
+### Keep a snapshot across events
 
-- IDs are decimal strings. Pass decoded path segments. Use `discord.query(record)` for URL parameters and `discord.body(record)?` for JSON. With `import qqcord/lib as discord`, `discord.project<T>(raw)?` reads event fields. Use `type_` for `type`, `uses_` for `uses` and `errors_` for `_errors`. Omit a field with `none`. For explicit null use an absent inner value of `? ?T`. See [examples](https://raw.githubusercontent.com/a1eksis/qqcord/main/docs/rest.md#optional-parameters).
-- Send with `client=rest.bot(token)?` and `resp=client.request(routes.get_my_user())?`. Use `rest.check(&resp)?` for raw responses or `rest.decode<T>(&resp)?` for checked, typed results. Keep `resp` alive for borrowed `str`. Use `Buf` for owned text.
-- `messages.draft` suppresses mentions by default. Extend the builder before `finish()`. Pass files through `client.request(...,files=...)`.
-- Acknowledge once. Defer slow work. Apply `cache.apply(e.name(),e.data())?` in shard order. Copy views before mutation with `str.buf_from`. Use `client.fork()` for independent worker pools sharing rate limits.
+```qq
+import qqcord/gateway
+import qqcord/state
+import std/json
+import std/str
 
-## In a qqcord checkout
+apply(cache *state.Cache,raw str)!badgateway|badevent uses alloc:
+ event=gateway.parse(raw)?
+ cache.apply(event.name(),event.data())?
 
-Find a route with `qq s --pub --json src/routes.qq`. Inspect its contract with `qq run -t native tools/check.qq -- show create_message`. Run `qq run -t native tools/check.qq` without credentials. The [task index](https://raw.githubusercontent.com/a1eksis/qqcord/main/llms.txt) links to the focused guides.
+test "an edit preserves the saved copy":
+ cache=state.cache(messages_per_channel=1)
+ apply(&cache,"{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"s\":1,\"d\":{\"channel_id\":\"10\",\"id\":\"42\",\"content\":\"first\"}}")?
+ saved=str.buf_from(cache.message("10","42")?)
+ apply(&cache,"{\"op\":0,\"t\":\"MESSAGE_UPDATE\",\"s\":2,\"d\":{\"channel_id\":\"10\",\"id\":\"42\",\"content\":\"edited\"}}")?
+ assert(json.obj_get(saved,"content")=="\"first\"")
+ assert(json.obj_get(cache.message("10","42")?,"content")=="\"edited\"")
+```
+
+See the [task index](llms.txt), [QQ language notes](https://raw.githubusercontent.com/qq-core/qq/v0.8.21/llms.txt) and [Discord API index](https://docs.discord.com/llms.txt).
