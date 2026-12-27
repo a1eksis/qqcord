@@ -1,0 +1,222 @@
+/// Generate v10 bindings and inspect the pinned OpenAPI contracts.
+import common: output,require
+import std/json
+import std/map
+import std/sort
+import std/str
+
+const COMMIT="860a27080be053cf05dc1a7f810eec5e0631ef43"
+
+struct Operation: name,method,path,auth,raw str
+
+_name(value str) str: if value.len>=2&&value[0]=='"': value[1..value.len-1] else: ""
+
+field(obj,key str) str: _name(json.obj_get(obj,key)??"")
+
+schema_source(raw str) str: json.obj_get(json.obj_get(raw,"components")??"","schemas")??""
+
+schemas(raw str) map.Map<str,str> uses io alloc:
+ shapes=map.new<str,str>()
+ it=json.obj_iter(schema_source(raw))
+ while pair=it.next(): shapes.set(pair.0,pair.1)
+ require(it.ok()&&shapes.len>0,"Invalid OpenAPI schemas")
+ shapes
+
+_auth(name,raw str) str:
+ // These operations have narrower authorization rules than the specification.
+ if name in "set_guild_application_command_permissions","get_my_oauth2_authorization","get_openid_connect_userinfo","list_my_connections": return "bearer"
+ bot=false
+ oauth=false
+ it=json.arr_iter(json.obj_get(raw,"security")??"")
+ while item=it.next():
+  if item=="{}": return "anonymous"
+  bot=bot||json.obj_get(item,"BotToken")!=none
+  oauth=oauth||json.obj_get(item,"OAuth2")!=none
+ if bot&&oauth: return "either"
+ if bot: return "bot"
+ if oauth: return "bearer"
+ ""
+
+operations(raw str) Vec<Operation> uses io alloc:
+ ops=Vec<Operation>{}
+ paths=json.obj_iter(json.obj_get(raw,"paths")??"")
+ while pair=paths.next():
+  it=json.obj_iter(pair.1)
+  while item=it.next():
+   method,obj=item
+   if method=="parameters": continue
+   name=field(obj,"operationId")
+   auth=_auth(name,obj)
+   require(name!=""&&auth!="",f"Invalid operation {method} {pair.0}")
+   ops.push(.{name,method,pair.0,auth,obj})
+  require(it.ok(),"Invalid OpenAPI path")
+ require(paths.ok()&&ops.len>0,"Invalid OpenAPI paths")
+ ops
+
+_extra(ops *Vec<Operation>) uses alloc:
+ // Discord documents these outside OpenAPI. Batch permissions is disabled upstream.
+ profile="/applications/{application_id}/users/{user_id}/identities/{provider_issued_user_id}/profile"
+ ops.push(.{"list_skus","get","/applications/{application_id}/skus","bot","{}"})
+ ops.push(.{"get_application_identity_profile","get",profile,"bot","{}"})
+ ops.push(.{"update_application_identity_profile","patch",profile,"bot","{}"})
+ ops.push(.{"get_application_identities_by_user_id","get","/users/{user_id}/application-identities/{application_id}","bot","{}"})
+ ops.push(.{"get_application_identities_by_external_id","get","/applications/{application_id}/application-identities/{provider_type}/{provider_issued_user_id}","bot","{}"})
+ ops.push(.{"delete_application_identity","post","/users/{user_id}/application-identities/{application_id}/{provider_type}/{provider_issued_user_id}/delete","bot","{}"})
+ ops.push(.{"update_my_guild_nick","patch","/guilds/{guild_id}/members/@me/nick","bot","{}"})
+ ops.push(.{"batch_edit_application_command_permissions","put","/applications/{application_id}/guilds/{guild_id}/commands/permissions","bearer","{}"})
+ ops.push(.{"oauth_token","post","/oauth2/token","anonymous","{}"})
+ ops.push(.{"oauth_revoke","post","/oauth2/token/revoke","anonymous","{}"})
+
+_hint(out *Buf,op Operation,shapes const *map.Map<str,str>) uses io alloc:
+ if op.name=="batch_edit_application_command_permissions":
+  out.push_line("/// Disabled by Discord. Use set_guild_application_command_permissions per command.")
+  return
+ start=out.len
+ params=json.arr_iter(json.obj_get(op.raw,"parameters")??"[]")
+ while p=params.next():
+  if field(p,"in")!="query": continue
+  out.push(if out.len==start: "/// Query " else: ", ")
+  out.push(field(p,"name"))
+  if json.obj_get(p,"required")=="true": out.push("!")
+ body=json.obj_get(op.raw,"requestBody")??"{}"
+ content=json.obj_get(body,"content")??"{}"
+ it=json.obj_iter(content)
+ if entry=it.next():
+  schema=json.obj_get(entry.1,"schema")??"{}"
+  ref=field(schema,"$ref")
+  if ref!="":
+   key=str.strip_prefix(ref,"#/components/schemas/")
+   schema=shapes.get(key)??""
+   require(schema!="",f"Unknown request schema {ref}")
+  fields=str.buf_new()
+  if field(schema,"type")=="array": fields.push("array")
+  else:
+   required=map.str_new()
+   keys=json.arr_iter(json.obj_get(schema,"required")??"[]")
+   while key=keys.next(): required.set(_name(key),1)
+   props=json.obj_iter(json.obj_get(schema,"properties")??"{}")
+   while pair=props.next():
+    if fields.len>0: fields.push(", ")
+    fields.push(pair.0)
+    if required.has(pair.0): fields.push("!")
+  if fields.len>0:
+   out.push(if out.len==start: "/// " else: ". ")
+   out.push(if json.obj_get(content,"application/json")!=none: "Body " else: "Form ")
+   out.push(fields)
+ if out.len>start: out.push("\n")
+
+_valid(name str) bool:
+ for c in name:
+  if !str.is_alnum(c)||'A'<=c<='Z': return false
+ name!=""
+
+_generate(ops const []Operation,shapes const *map.Map<str,str>,write bool) uses io alloc:
+ head=f"// Generated by tools/spec.qq from discord/discord-api-spec {COMMIT[..8]} (MIT).\n"
+ src=str.buf_from(head)
+ src.push_line("/// Discord v10. Construct a route, then pass it to Client.request. ! marks required fields.")
+ src.push_line("import route: Auth,Route,bind\n")
+ tests=str.buf_from(head)
+ tests.push_line("import route: Route\nimport routes\n")
+ tests.push_line("_expect(r Route,method,target str) bool!badpath uses alloc:")
+ tests.push_line(" path=r.path()?")
+ tests.push_line(" r.method==method&&path.as_str()==target\n")
+ names=map.str_new()
+ for i,op in ops:
+  require(_valid(op.name)&&!names.has(op.name),f"Invalid or duplicate operation {op.name}")
+  names.set(op.name,1)
+  method=str.to_upper(op.method)
+  args=str.buf_new()
+  call=str.buf_new()
+  target=str.buf_new()
+  count=0
+  for part in str.split_by(op.path,'/') if part!="":
+   target.push("/")
+   if !str.starts_with(part,"{"):
+    target.push(part)
+    continue
+   count++
+   key=str.strip_suffix(part[1..],"}")
+   require(count<=4&&_valid(key)&&str.ends_with(part,"}"),f"Invalid parameter in {op.path}")
+   args.push(",")
+   args.push(key)
+   if count>1: call.push(",")
+   call.push(f"\"{count}\"")
+   target.push_u64(count)
+  require(count==str.count(op.path,"{"),f"Invalid path {op.path}")
+  _hint(&src,op,shapes)
+  src.push(f"{op.name}(")
+  if count>0:
+   src.push(args.as_str()[1..])
+   src.push(" str")
+  src.push_line(f") Route: bind(\"{method}\",\"{op.path}\",Auth.{op.auth}{args})")
+  if i%20==0: tests.push_line(f"test \"v10 wire paths from {op.name}\":")
+  tests.push_line(f" assert(_expect(routes.{op.name}({call}),\"{method}\",\"{target}\")?)")
+ output("src/routes.qq",src,write)
+ output("tests/routes_test.qq",tests,write)
+
+_list(ops const []Operation,shapes const *map.Map<str,str>) Buf uses alloc:
+ names=Vec<str>{}
+ for name,_ in shapes: names.push(name)
+ sort.sort_str(names[..])
+ out=str.buf_from("{\"operations\": [")
+ for i,op in ops:
+  if i!=0: out.push(", ")
+  json.push_str(&out,op.name)
+ out.push("], \"schemas\": [")
+ for i,name in names:
+  if i!=0: out.push(", ")
+  json.push_str(&out,name)
+ out.push("]}")
+ out
+
+_compact(raw str) Buf uses io alloc:
+ out=str.buf_with_cap(raw.len)
+ p=json.parser(raw)
+ while p.pos<raw.len:
+  p.skip_ws()
+  start=p.pos
+  if p.peek()=='"': require(p.skip_val(),"Invalid JSON string")
+  else: _=p.advance(1)
+  out.push(raw[start..p.pos])
+ out
+
+_contract(raw str,op Operation) Buf uses io alloc:
+ group=json.obj_get(json.obj_get(raw,"paths")??"",op.path)??"{}"
+ params=json.array()
+ for obj in [group,op.raw]:
+  it=json.arr_iter(json.obj_get(obj,"parameters")??"[]")
+  while param=it.next(): params.add_raw(param)
+ out=json.object()
+ method=str.to_upper(op.method)
+ out.add_str("method",method)
+ out.add_str("path",op.path)
+ out.add_str("auth",op.auth)
+ it=json.obj_iter(op.raw)
+ while pair=it.next():
+  out.add_raw(pair.0,if pair.0=="parameters": params.finish() else: pair.1)
+ if json.obj_get(op.raw,"parameters")==none: out.add_raw("parameters",params.finish())
+ _compact(out.finish())
+
+run(raw,action,name str) uses io alloc:
+ shapes=schemas(raw)
+ if action=="show":
+  if shape=shapes.get(name):
+   puts(_compact(shape))
+   return
+ ops=operations(raw)
+ _extra(&ops)
+ match action:
+  "list": puts(_list(ops,&shapes))
+  "show":
+   for op in ops if op.name==name:
+    puts(_contract(raw,op))
+    return
+   require(false,f"Unknown operation or schema '{name}'. Use list.")
+  _: _generate(ops,&shapes,action=="write")
+
+test "wire contracts preserve descriptions and merge path and query parameters":
+ raw="{\"paths\":{\"/p\":{\"parameters\":[1],\"get\":{\"operationId\":\"example\",\"parameters\":[2],\"description\": \"a  b\",\"security\":[{}, {\"BotToken\":[]}]}}}}"
+ ops=operations(raw)
+ assert(ops.len==1&&ops[0].auth=="anonymous")
+ result=_contract(raw,ops[0])
+ assert(json.obj_get(result,"parameters")=="[1,2]"&&field(result,"description")=="a  b")

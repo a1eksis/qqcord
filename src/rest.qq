@@ -12,12 +12,13 @@ import std/time
 import std/url
 import limits
 import messages
+import params
 import route: Auth,Route
 import routes
 import upload
 
 const API="https://discord.com/api/v10"
-const USER_AGENT="DiscordBot (https://github.com/a1eksis/qqcord, 0.1.0)"
+const USER_AGENT="DiscordBot (https://github.com/a1eksis/qqcord, 0.2.0)"
 
 type Error=TlsDialErr|badurl|badpath|badheader|badjson|badfile|auth|ratelimited|canceled|deadline
 
@@ -105,7 +106,7 @@ retry_after_ms(resp const *http.Resp) uint: limits.retry_ms(resp)
 /// Decode a projection with only the fields you need. A str borrows resp. A Buf owns decoded UTF-8.
 decode<T>(resp const *http.Resp) T!api|serde.SerdeErr uses alloc:
  check(resp)?
- serde.from_json<T>(resp.body())?
+ params.project<T>(resp.body())?
 
 /// Consume the response after checking for success. A 204 yields an empty buffer.
 expect(resp http.Resp) Buf!api uses alloc:
@@ -342,7 +343,7 @@ test "cancellation is checked before connecting":
  _=client.request(routes.get_gateway(),options=Options{ctx=&ctx}) catch {canceled: return}?
  assert(false)
 
-struct _Projection: id str,username Buf
+struct _Projection: id str,username Buf,bot ?bool
 
 _compressed(data str) http.Resp!badhttp|limit uses alloc:
  z=gzip.compress_str(data)
@@ -356,7 +357,7 @@ test "gzip keeps rate metadata and supports projection onto a QQ record":
  assert(decoded.body()==data&&decoded.header("X-RateLimit-Remaining")=="3")
  assert(decoded.header("Content-Encoding")==none&&decoded.header("Content-Length")==none)
  user=decode<_Projection>(&decoded)?
- assert(user.id=="18446744073709551615"&&user.username.as_str()=="é")
+ assert(user.id=="18446744073709551615"&&user.username.as_str()=="é"&&user.bot==none)
  _=_decompress(_compressed(data)?,data.len-1) catch {limit: return}?
  assert(false)
 

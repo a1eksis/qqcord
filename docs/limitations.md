@@ -4,9 +4,9 @@ This tracks the shipped [qq 0.8.20 SDK](https://github.com/qq-core/qq/releases/t
 
 ## 1. Native UDP
 
-[Voice](voice.md) uses the optional [POSIX driver](../voice_native/src/media.c) for connected datagrams, deadlines and UDP discovery. The core library needs no unsafe grants. The driver requires a native build on macOS or Linux.
+[Voice](voice.md) uses the optional [UDP module](../voice_native/src/_udp.qq) for connected datagrams, deadlines and UDP discovery. It calls the operating system directly from QQ. The two-client test has a [small UDP relay](../voice_native/tests/relay.qq). The core library needs no unsafe grants. The driver requires a native build on macOS or Linux.
 
-When `std/net` supports UDP, move datagram I/O into QQ. Check address families, source selection, truncated packets, timeouts, reconnects and socket cleanup. Run the two-client voice loopback and a muted join. Keep libdave for encrypted media until an interoperable implementation can replace it independently.
+When `std/net` ships UDP, replace both socket implementations with its bind, connect, send, receive and readiness calls. Remove the dynamic lookup of errno, the platform constants, the link to `dl` and the matching build flags. Check address families, source selection, truncated packets, timeouts, reconnects and socket cleanup. Run the two-client voice loopback and a muted join. Keep libdave for encrypted media until an interoperable implementation can replace it independently.
 
 ## 2. Stateful DEFLATE
 
@@ -32,11 +32,13 @@ Adopt explicit enum discriminants once QQ supports assigned numeric values, chec
 
 Compare a standard multi-field view against these helpers. Check escaped names, duplicate routing keys, unknown fields, malformed suffixes, exact snowflakes and owner lifetimes. Measure nested interactions and member chunks alongside smaller messages. Incremental speedups must preserve validation at the HTTP and Gateway boundaries.
 
+[Sparse requests](../src/params.qq) omit absent optionals and preserve explicit nulls with `? ?T`. Compare a future standard patch writer and presence-aware decoder with these cases before replacing either. Check keyword aliases, repeated query keys, nested records, non-finite numbers, owned text and absent values. A failed write must never produce a partial request.
+
 ## 6. Unicode properties
 
 `std/unicode` decodes scalars. [Generated ranges](../src/_command_chars.qq) supply the category, script and lowercase rules needed by [Discord command names](https://docs.discord.com/developers/interactions/application-commands#application-command-naming).
 
-Once the SDK exposes these properties, compare the accepted code points against [the pinned Unicode generator](../tools/names.py). Include Thai and Devanagari signs, uncased letters and characters outside the BMP. Review version differences before deleting the generator, its checks and its license notice.
+Once the SDK exposes these properties, compare the accepted code points against [the pinned Unicode generator](../tools/names.qq). Include Thai and Devanagari signs, uncased letters and characters outside the BMP. Review version differences before deleting the generator, its checks and its license notice.
 
 ## 7. Integrated profiling
 
@@ -46,7 +48,7 @@ When profiling ships, capture the same workloads on arm64 and Linux. Preserve th
 
 ## 8. Line and branch coverage
 
-The release CLI has no `qq test --coverage` flag. [The current probe](../tools/coverage.py) instruments a disposable copy using native function-entry counters. The optional voice driver has its own check. Neither measures branches or C library internals.
+The release CLI has no `qq test --coverage` flag. [The current probe](../tools/coverage.qq) instruments a disposable copy using native function-entry counters. The optional voice driver has its own check. These checks measure QQ functions, including private helpers. They do not measure branch coverage or external library internals.
 
 Once built-in coverage is available, compare its inventory with the current one. Check generics, private helpers, error exits, implicit cleanup and native workers. Report functions, lines and branches separately. Remove the probe only after the new tool covers the measured targets.
 
@@ -66,8 +68,14 @@ When the SDK can transfer a validated frame through a safe consuming method, mea
 
 [Cache inserts](../src/_state_data.qq) use `get_or_put`. Updating an existing row can require a second lookup to replace the buffer. In qq 0.8.20, a helper that replaces a buffer through `*ptr` can pass `qq audit --summary --no-std` because it declares no `mem` effect. The package policy checks explicit dereferences separately and requires a `mem` grant. Check the installed dependency with `qq add ../qqcord --dry-run --json` from a sibling project.
 
-Revisit this once the SDK offers safe in-place replacement for owned values. Check that replacement drops the previous buffer exactly once. Compare inserts, updates and memory retention, and run `python3 tools/consumer.py` from the repository root.
+Revisit this once the SDK offers safe in-place replacement for owned values. Check that replacement drops the previous buffer exactly once. Compare inserts, updates and memory retention, and run `qq run -t native tools/check.qq -- consumer` from the repository root.
+
+## 12. System certificate verification on macOS
+
+QQ handles the TLS connection. Its [macOS verifier](https://github.com/qq-core/qq/blob/v0.8.20/std/_tls_trust.qq) starts `/usr/bin/security verify-cert` to check the chain. The process can write diagnostics to stdout even when the caller only prints JSON. See [QQ issue 48](https://github.com/qq-core/qq/issues/48). For the pinned reference downloads, [the developer tool](../tools/common.qq) selects the system PEM bundle on macOS and checks the expected SHA-256 digest. The library still honors the caller's trust configuration.
+
+Prefer an in-process QQ standard library binding to Apple's [server policy for the requested hostname](https://developer.apple.com/documentation/security/secpolicycreatessl%28_%3A_%3A%29) and [SecTrust evaluation](https://developer.apple.com/documentation/security/sectrustevaluatewitherror%28_%3A_%3A%29). Preserve Keychain trust settings, network fetch policy and explicit CA bundles. Keep blocking trust work off the Gateway event loop. Check trusted, expired, wrong-host and untrusted certificates, timeouts, resource cleanup and clean JSON stdout. Retire the tool workaround after verifying the release on macOS.
 
 ## Checking a new SDK
 
-Use matching compiler and standard library versions in an isolated checkout. Run `sh tools/check.sh`, repeat the relevant [live or loopback checks](testing.md), then install the candidate revision into a fresh consumer. Update the documented minimum, CI binary and checksum together. Record the release that closed each item.
+Use matching compiler and standard library versions in an isolated checkout. Run `qq run -t native tools/check.qq`, repeat the relevant [live or loopback checks](testing.md), then install the candidate revision into a fresh consumer. Update the documented minimum, CI binary and checksum together. Record the release that closed each item.

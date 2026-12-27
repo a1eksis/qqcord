@@ -1,0 +1,59 @@
+/// Shared checks for maintainers. Run from the repository root.
+import std/fs
+import std/glob
+import std/json
+import std/io
+import std/http_tls
+import std/crypto
+import std/os
+import std/str
+import std/regex
+
+require(ok bool,message str) uses io:
+ if !ok:
+  io.eprintln(message)
+  exit(1)
+
+pattern(s str) regex.Regex uses io alloc:
+ regex.compile(s) !_:
+  io.eprintln(f"Invalid pattern {s}")
+  exit(1)
+
+read(file str) Buf uses io alloc:
+ fs.read_all(file) !_:
+  io.eprintln(f"Cannot read {file}")
+  exit(1)
+
+output(file,body str,write bool) uses io alloc:
+ if write:
+  fs.write_atomic_ex(file,body,0o644,false) !_: require(false,f"Cannot write {file}")
+ else:
+  actual=read(file)
+  require(actual==body,f"{file} differs. Run qq run -t native tools/check.qq -- generate")
+
+// Use the compiler for actual public names and source lines, including generic methods.
+symbols(root str,pub_only bool=true) Buf!io|exec|limit uses io alloc:
+ files=glob.walk(root,"*.qq",1)?
+ args Vec<str>=["qq","s","--json"]
+ if pub_only: args.push("--pub")
+ for i..files.len: args.push(files[i].as_str())
+ os.exec_output(args)?
+
+entries(raw,key str) json.ArrIter: json.arr_iter(json.obj_get(raw,key)??"[]")
+
+run(args const []str)!failed uses alloc io:
+ if os.exec(args)!=0:
+  io.eprintln(f"Command failed: {str.join(args," ")}")
+  fail failed
+
+source(file,url,digest str) Buf uses io net alloc:
+ raw=if file!="": read(file) else:
+  // shortcut: qq 0.8.20's macOS trust command writes diagnostics to stdout. Remove when fixed.
+  client=http_tls.client(if fs.is_file("/usr/bin/security")&&fs.is_file("/etc/ssl/cert.pem"): "/etc/ssl/cert.pem" else: "")
+  res=client.request("GET",url,max_body=8*1024*1024,timeout_ms=30000) !_:
+   io.eprintln(f"Cannot download {url}")
+   exit(1)
+  require(res.status==200,f"GET {url} returned HTTP {res.status}")
+  res.into_body()
+ require(crypto.sha256_hex_buf(raw)==digest,f"Unexpected contents for {url}")
+ raw

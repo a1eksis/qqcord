@@ -11,7 +11,7 @@ The same command handler works over Discord’s Gateway or on your own [HTTP ser
 Install [qq 0.8.20](https://github.com/qq-core/qq/releases/tag/v0.8.20). If you’re starting a new project, run `qq init mybot` and `cd mybot`. Then add qqcord.
 
 ```sh
-qq add github.com/a1eksis/qqcord@v0.1.0
+qq add github.com/a1eksis/qqcord@v0.2.0
 ```
 
 ### Your first command
@@ -70,6 +70,6 @@ Start with [ai.txt](ai.txt) for a command you can test offline. Use [llms.txt](l
 
 ## Contributing
 
-[Issues](https://github.com/a1eksis/qqcord/issues) and pull requests are welcome. Run [the checks](docs/testing.md) with `sh tools/check.sh`. You don’t need a bot token.
+[Issues](https://github.com/a1eksis/qqcord/issues) and pull requests are welcome. Run [the checks](docs/testing.md) with `qq run -t native tools/check.qq`. You don’t need a bot token.
 
 [Apache-2.0](LICENSE) · [Credits](NOTICE) · [API coverage](docs/coverage.md) · [QQ limitations](docs/limitations.md)

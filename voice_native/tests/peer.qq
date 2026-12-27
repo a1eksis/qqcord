@@ -3,15 +3,21 @@ import std/os
 import std/json
 import voice_native/lib as native
 
-main()!voice.Error|left uses alloc io net sync:
- user=os.argv(1)
- port=os.argv(2)
+struct Job: id,port uint,pk byte[32]
+
+run(job Job) bool uses alloc io net sync:
+ _call(job) !_: return false
+ true
+
+_call(job Job)!voice.Error|left uses alloc io net sync:
+ user=f"{job.id}"
+ pin=job.pk[..] as str
  m=native.media()?
  pending=voice.join("1","33",user)?
  server=json.object()
  server.add_str("guild_id","1")
  server.add_str("token","test")
- endpoint=f"loop.discord.media:{port}"
+ endpoint=f"loop.discord.media:{job.port}"
  server.add_str("endpoint",endpoint)
  state=json.object()
  state.add_str("guild_id","1")
@@ -21,10 +27,12 @@ main()!voice.Error|left uses alloc io net sync:
  state.add_str("session_id",sid)
  if pending.update("VOICE_SERVER_UPDATE",server.finish())?: fail badvoice
  pending.update("VOICE_STATE_UPDATE",state.finish())? else badvoice
- call=voice.connect(pending,&m,"ca.pem")?
+ call=voice.connect(pending,&m,pin)?
  n=0
  ready=false
+ deadline=os.now_ns()+15_000_000_000
  while true:
+  os.now_ns()<deadline else timeout
   e=call.poll(5)? else continue
   match e:
    .ready:
@@ -36,10 +44,11 @@ main()!voice.Error|left uses alloc io net sync:
    .opus(packet):
     assert(packet.opus.as_str()==voice.SILENCE)
     n+=1
+    if n==6: call.wants(false,[42])?
    .speaking(info): assert(info.ssrc==info.user_id)
    .closed(code):
     assert(voice.can_resume(code)&&!call.ready())
-    call.resume("ca.pem")?
+    call.resume(pin)?
    .resumed:
     assert(ready&&call.ready()&&n==6)
     call.send(voice.SILENCE)?

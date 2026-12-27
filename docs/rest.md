@@ -9,7 +9,7 @@ import qqcord/lib as discord
 import qqcord/routes
 import std/serde
 
-struct User: id str,username Buf
+struct User: id str,username Buf,bot ?bool
 
 my_name(client *discord.Client) Buf!discord.Error|api|serde.SerdeErr uses alloc io net sync:
  resp=client.request(routes.get_my_user())?
@@ -17,26 +17,48 @@ my_name(client *discord.Client) Buf!discord.Error|api|serde.SerdeErr uses alloc 
  user.username.take()
 ```
 
-`decode<T>` checks for HTTP success and reads a strict projection with `std/serde`. Declare required fields in your own record. Unknown fields are skipped. A `str` borrows unescaped JSON from the response. A `Buf` owns text including escaped Unicode. Use `std/json` for variably sized arrays, unions and partial updates where omission differs from null.
+`decode<T>` checks the HTTP status, then reads the fields you declared. Use `discord.project<T>(raw)?` to read a Gateway payload the same way. Fields like `bot ?bool` can be absent or null. Missing required fields, duplicate requested keys and invalid JSON are errors. Extra fields are skipped. A `str` borrows unescaped text from the source. A `Buf` owns decoded text including escaped Unicode. Use `std/json` for variable-length response arrays and unions.
 
 - `discord.expect(resp)?` consumes a successful response and returns its body. A 204 yields an empty buffer.
 - `discord.check(&resp)?` keeps the response intact. Read `resp.status`, `resp.header("...")`, `discord.code(&resp)` and `resp.body()` to handle structured errors. The transport returns non-2xx statuses to the caller.
 - Pass decimal strings for snowflakes, including values above the JavaScript safe integer range. `snowflake.timestamp_ms` and `snowflake.cursor` convert between IDs and Unix millisecond boundaries.
-- Query values go through `std/url`. Pass the resulting string without a leading question mark. Route arguments are decoded input. For example, pass `"✅"` or `"wave:123"` as the reaction name.
+- Pass decoded path segments. For example, pass `"✅"` or `"wave:123"` as the reaction name.
+
+## Optional parameters
+
+Use a QQ record for the parameters you want to send. `discord.query` URL-encodes the pairs without a leading `?` and skips absent values. An array or slice repeats its key. Pass a single string when the endpoint calls for a comma-separated list.
 
 ```qq
+import qqcord/lib as discord
 import qqcord/routes
-import std/str
-import std/url
+
+struct Page: before,after ?str,limit uint
 
 test "page through messages":
- query=str.buf_new()
- pairs=url.query(&query)
- pairs.add("before","123")
- pairs.add_u64("limit",50)
+ query=discord.query(Page{before="123" limit=50})
  r=routes.list_messages("456")
  assert(r.path(query)?=="/channels/456/messages?before=123&limit=50")
 ```
+
+`discord.body` omits optional fields set to `none`. It preserves empty strings, empty lists, `false` and zero. To explicitly clear a nullable field, give a nested optional an absent inner value. Use `type_` and `uses_` for Discord’s `type` and `uses`. All other names keep their spelling.
+
+```qq
+import qqcord/lib as discord
+
+struct MemberEdit: nick ? ?str,mute ?bool
+
+test "clear a nickname without touching mute":
+ edit=MemberEdit{}
+ assert(discord.body(edit)?=="{}")
+ clear ?str=none
+ edit.nick=clear
+ body=discord.body(edit)?
+ assert(body=="{\"nick\":null}")
+ patch=discord.project<MemberEdit>(body)?
+ assert(patch.nick!=none&&patch.nick?==none&&patch.mute==none)
+```
+
+Pass the resulting buffers as `client.request(route,body,query=query)?`, or supply only the argument you need. Individual text fields accept `str` and `Buf`, including `? ?Buf` for nullable text. For arrays and nullable nested objects, use borrowed `str` fields and slices. `body` serializes the record as written, so use `messages.draft` below for the default mention policy.
 
 ## Write messages
 

@@ -1,0 +1,248 @@
+/// Check generated bindings against Discord's independently pinned reference tables.
+import common: output,pattern,read,require
+import spec
+import std/json
+import std/owned_map
+import std/owned_set
+import std/regex
+import std/sort
+import std/str
+
+const COMMIT="391bea74b9b5850901ccc1c61443f7adf31ce5d1"
+const _PARAM=r"\{[^}]+\}"
+
+_minus(a,b const *owned_set.OwnedStrSet) Vec<str> uses alloc:
+ out=Vec<str>{}
+ for i..a.len():
+  key=a.key_at(i)
+  if !b.has(key): out.push(key)
+ sort.sort_str(out[..])
+ out
+
+_verify(actual,expected const *owned_set.OwnedStrSet,what str,exact bool=true) uses io alloc:
+ missing=_minus(expected,actual)
+ if missing.len==0&&(!exact||actual.len()==expected.len()): return
+ extra=str.buf_new()
+ if exact:
+  added=_minus(actual,expected)
+  extra=str.join(added,", ")
+ require(false,f"{what}: missing [{str.join(missing,", ")}], extra [{extra}]")
+
+_wire(method,path str,token *regex.Regex) Buf uses alloc:
+ normalized=token.replace_all(path,"{}")
+ f"{method} {normalized}"
+
+_http(raw str,pages const *owned_map.OwnedStrMap<Buf>) uses io alloc:
+ token=pattern(_PARAM)
+ source=read("src/routes.qq")
+ binding=pattern("^(\\w+)\\(.*?\\) Route: bind\\(\"([A-Z]+)\",\"([^\"]+)\"")
+ actual=owned_set.new()
+ wire=owned_set.new()
+ for line in str.lines(source):
+  m=binding.captures(line)??continue
+  name=m.get(1,line)??""
+  method=m.get(2,line)??""
+  path=m.get(3,line)??""
+  _=actual.add(f"{name} {method} {path}")
+  require(wire.add(_wire(method,path,&token)),"Duplicated wire path")
+ known=owned_set.new()
+ route=pattern("<Route method=\"([A-Z]+)\">(.*)</Route>")
+ link=pattern(r"\[([^\]]*)\]\([^)]+\)")
+ for name,body in pages if !str.ends_with(name,"change-log.mdx"):
+  for line in str.lines(body.as_str()) if str.contains(line,"<Route "):
+   m=route.captures(line) else:
+    require(false,f"Unreadable route in {name}")
+    return
+   method=m.get(1,line)??""
+   unescaped=str.replace_all(m.get(2,line)??"","\\","")
+   path=link.replace_all(unescaped,"$1")
+   _=known.add(_wire(method,path,&token))
+ declared=known.len()
+ _verify(&wire,&known,"Reference routes",false)
+ expected=owned_set.new()
+ ops=spec.operations(raw)
+ for op in ops:
+  method=str.to_upper(op.method)
+  _=expected.add(f"{op.name} {method} {op.path}")
+  _=known.add(_wire(method,op.path,&token))
+ _verify(&actual,&expected,"OpenAPI bindings",false)
+ _=known.add("POST /oauth2/token")
+ _=known.add("POST /oauth2/token/revoke")
+ _verify(&wire,&known,"Known wire paths")
+ puts(f"{ops.len} OpenAPI operations, {declared} reference routes, {actual.len()} distinct bindings including OAuth2")
+
+_alias(key,title str) str:
+ match key:
+  "ApplicationCommandType":
+   match title:
+    "CHAT": "CHAT_INPUT"
+    "USER": "USER_COMMAND"
+    "MESSAGE": "MESSAGE_COMMAND"
+    _: title
+  "InteractionTypes":
+   match title:
+    "APPLICATION_COMMAND": "COMMAND"
+    "MESSAGE_COMPONENT": "COMPONENT"
+    "APPLICATION_COMMAND_AUTOCOMPLETE": "AUTOCOMPLETE"
+    "SOCIAL_LAYER_SKU_PURCHASE_ELIGIBILITY": "SKU_PURCHASE_ELIGIBILITY"
+    _: title
+  "InteractionCallbackTypes":
+   match title:
+    "CHANNEL_MESSAGE_WITH_SOURCE": "MESSAGE"
+    "DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE": "DEFERRED"
+    "DEFERRED_UPDATE_MESSAGE": "DEFERRED_UPDATE"
+    "UPDATE_MESSAGE": "UPDATE"
+    "APPLICATION_COMMAND_AUTOCOMPLETE_RESULT": "SUGGESTIONS"
+    "SOCIAL_LAYER_SKU_PURCHASE_ELIGIBILITY": "SKU_ELIGIBILITY_RESULT"
+    _: title
+  _: title
+
+_pairs(src,expr str) owned_set.OwnedStrSet uses io alloc:
+ re=pattern(expr)
+ out=owned_set.new()
+ for line in str.lines(src):
+  m=re.captures(line)??continue
+  name=m.get(1,line)??""
+  value=m.get(2,line)??""
+  _=out.add(f"{name}={value}")
+ out
+
+_kinds(raw str) uses io alloc:
+ shapes=spec.schemas(raw)
+ for pair in [("ApplicationCommandType","commands"),("ApplicationCommandOptionType","commands"),("InteractionTypes","interactions"),("InteractionCallbackTypes","interactions"),("MessageComponentTypes","components")]:
+  key,module=pair
+  shape=shapes.get(key)??""
+  it=json.arr_iter(json.obj_get(shape,"oneOf")??"")
+  expected=owned_set.new()
+  while item=it.next():
+   name=_alias(key,spec.field(item,"title"))
+   value=json.obj_get(item,"const")??""
+   _=expected.add(f"{name}={value}")
+  require(it.ok()&&expected.len()>0,f"Invalid schema {key}")
+  src=read(f"src/{module}.qq")
+  actual=_pairs(src,r"^const (\w+)=(\d+)$")
+  _verify(&actual,&expected,key,false)
+  puts(f"{key} {expected.len()}")
+ ref=pattern("\"\\$ref\"\\s*:\\s*\"#/components/schemas/[^\"]+\"")
+ for span in ref.find_all(raw):
+  path=raw[span.start..span.end-1]
+  split=str.rsplit_once(path,"/")??("","")
+  require(shapes.has(split.1),f"Broken schema reference {split.1}")
+ it=json.obj_iter(spec.schema_source(raw))
+ while pair=it.next():
+  require(shapes.get(pair.0)==pair.1,f"Schema lookup mismatch for {pair.0}")
+ puts(f"{shapes.len} schemas available for lookup")
+
+_page(pages const *owned_map.OwnedStrMap<Buf>,key str) str uses io alloc:
+ v=pages.get_ref(key) else:
+  require(false,f"Missing page {key}")
+  return ""
+ v.as_str()
+
+_between(body,start,end str) str uses io alloc:
+ a=str.split_once(body,start) else:
+  require(false,f"Missing section {start}")
+  return ""
+ b=str.split_once(a.1,end) else:
+  require(false,f"Missing section end {end}")
+  return ""
+ b.0
+
+_bits(module,body,expr str) uint uses io alloc:
+ src=read(f"src/{module}.qq")
+ actual=_pairs(src,r"^const (\w+)=1<<(\d+)$")
+ expected=_pairs(body,expr)
+ _verify(&actual,&expected,module)
+ actual.len()
+
+_dispatch(out *Buf,key,names str) uses alloc:
+ if names=="[]": return
+ if key=="": out.push_line(f" _dispatch({names},0)?")
+ else:
+  dm=if str.starts_with(key,"DIRECT_"): ",true" else: ""
+  out.push_line(f" _dispatch({names},intents.{key}{dm})?")
+
+_events(pages const *owned_map.OwnedStrMap<Buf>,write bool) uses io alloc:
+ dispatch=_page(pages,"events/gateway-events.mdx")
+ receive=_between(dispatch,"## Receive Events","#### Hello")
+ names=owned_set.new()
+ event=pattern(r"^\| \[([^\]]+)\]")
+ for line in str.lines(receive):
+  m=event.captures(line)??continue
+  title=m.get(1,line)??""
+  upper=str.to_upper(title)
+  name=str.replace_all(upper," ","_")
+  if !(name.as_str() in "HELLO","RECONNECT","INVALID_SESSION"): _=names.add(name)
+ gateway=_page(pages,"events/gateway.mdx")
+ section=str.split_once(gateway,"### List of Intents")??("","")
+ intents=_between(section.1,"```","```")
+ group=r"^(\w+) \(1 << (\d+)\)"
+ count=_bits("intents",intents,group)
+ flags=_bits("permissions",_page(pages,"topics/permissions.mdx"),r"^\| ([A-Z_]+).*?\(1 << (\d+)\)")
+ out=f"// Generated by tools/parity.qq from Discord's event tables at {COMMIT[..8]}.\n"
+ out.push_line("import src/gateway\nimport src/intents\nimport src/server\nimport std/json\n")
+ out.push_line("_dispatch(names const []str,expected uint,dm bool=false)!badgateway uses alloc:")
+ out.push_line(" for name in names:")
+ out.push_line("  packet=json.object()")
+ out.push_line("  packet.add_str(\"t\",name)")
+ out.push_line("  packet.add_u64(\"s\",42)")
+ out.push_line("  packet.add_u64(\"op\",0)")
+ out.push_line("  packet.add_raw(\"d\",\"{}\")")
+ out.push_line("  event=gateway.parse(packet.finish())?")
+ out.push_line("  assert(event.name()==name&&event.sequence()==42&&event.data()==\"{}\")")
+ out.push_line("  assert(intents.for_event(name,dm)==expected)\n")
+ out.push_line("test \"all documented Gateway dispatches and intent groups\":")
+ gated=owned_set.new()
+ groups=pattern(group)
+ entry=pattern(r"^\s+- (\w+)")
+ key=""
+ events=json.array()
+ for line in str.lines(intents):
+  if m=groups.captures(line):
+   _dispatch(&out,key,events.finish())
+   events.reset()
+   key=m.get(1,line)??""
+  elif m=entry.captures(line):
+   name=m.get(1,line)??""
+   // GUILD_MEMBERS adds updates for other users' threads.
+   if key=="GUILD_MEMBERS"&&name=="THREAD_MEMBERS_UPDATE": continue
+   events.add_str(name)
+   _=gated.add(name)
+ _dispatch(&out,key,events.finish())
+ _verify(&names,&gated,"Intent table",false)
+ ungated=_minus(&names,&gated)
+ events.reset()
+ for name in ungated: events.add_str(name)
+ _dispatch(&out,"",events.finish())
+ events.reset()
+ webhook=pattern(r"^\| \[.+?\s+\| `([A-Z_]+)`")
+ hooks=0
+ for line in str.lines(_page(pages,"events/webhook-events.mdx")):
+  m=webhook.captures(line)??continue
+  events.add_str(m.get(1,line)??"")
+  hooks++
+ puts(f"{names.len()} dispatches, {count} intents, {flags} permission bits, {hooks} webhook events")
+ out.push_line("\ntest \"all documented outgoing webhook events\":")
+ out.push_line(f" for name in {events.finish()}:")
+ out.push_line("  event=json.object()")
+ out.push_line("  event.add_str(\"type\",name)")
+ out.push_line("  event.add_str(\"timestamp\",\"2026-01-01T00:00:00Z\")")
+ out.push_line("  event.add_raw(\"data\",\"{}\")")
+ out.push_line("  packet=json.object()")
+ out.push_line("  packet.add_u64(\"type\",1)")
+ out.push_line("  packet.add_u64(\"version\",1)")
+ out.push_line("  packet.add_str(\"application_id\",\"1\")")
+ out.push_line("  packet.add_raw(\"event\",event.finish())")
+ out.push_line("  parsed=server.parse_event(packet.finish())? else badevent")
+ out.push_line("  assert(parsed.name.as_str()==name&&parsed.data()==\"{}\")")
+ output("tests/events_test.qq",out,write)
+
+run(raw str,pages *owned_map.OwnedStrMap<Buf>,write bool) uses io alloc:
+ _http(raw,pages)
+ _kinds(raw)
+ _events(pages,write)
+
+test "wire comparison preserves fixed paths and ignores placeholder names":
+ token=pattern(_PARAM)
+ assert(_wire("PATCH","/channels/{channel.id}/pins/{message.id}",&token)=="PATCH /channels/{}/pins/{}")
+ assert(_wire("GET","/users/@me",&token)=="GET /users/@me")

@@ -1,6 +1,6 @@
 # Throughput and memory
 
-These are local replay measurements on an Apple M5 Max, macOS arm64, qq 0.8.20, native release builds. The first table gives the median of three fresh processes for each workload. Peak RSS includes the process, queues and fixtures. Times cover the measured loop. Reproduce the workload on your own host before sizing a deployment.
+These are local replay measurements of [qqcord 0.1.0](https://github.com/a1eksis/qqcord/tree/v0.1.0) on an Apple M5 Max, macOS arm64, qq 0.8.20, native release builds. The first table gives the median of three fresh processes for each workload. Peak RSS includes the process, queues and fixtures. Times cover the measured loop. Reproduce the workload on your own host before sizing a deployment.
 
 | Workload | Items | Time | Items/s | Peak RSS (MB) |
 | --- | ---: | ---: | ---: | ---: |

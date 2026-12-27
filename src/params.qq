@@ -1,0 +1,183 @@
+/// Encode sparse Discord objects and query strings directly from QQ records.
+import _fields as fields
+import std/json
+import std/serde
+import std/str
+import std/url
+
+// Both "kind" and "type" occur in Discord objects. Only escape QQ keywords.
+_key(name str) str: if name in "type_","uses_": str.strip_suffix(name,"_") else: name
+
+_write<T>(out *Buf,value T)!badjson uses alloc:
+ if T.kind=="opt":
+  if x=value: _write(out,x)?
+  else: out.push("null")
+ elif T.type_id==Buf.type_id||T.kind=="str":
+  str.is_utf8(value) else badjson
+  json.push_str(out,value)
+ elif T.kind=="struct": _record(out,&value)?
+ elif T.kind=="array"||T.kind=="slice":
+  out.push_byte('[')
+  for i,item in value:
+   if i!=0: out.push_byte(',')
+   _write(out,item)?
+  out.push_byte(']')
+ elif T.kind=="float": json.push_f64(out,value as f64) else badjson
+ elif T.is_int||T.kind=="bool"||T.is_plain_enum: serde.to_json(&value,out)
+ else: comptime_error("Unsupported Discord JSON field")
+
+_record<T>(out *Buf,value const *T)!badjson uses alloc:
+ out.push_byte('{')
+ first=true
+ for f in T.fields:
+  if f.type.kind=="opt":
+   if f.get(value)==none: continue
+  if !first: out.push_byte(',')
+  first=false
+  json.push_str(out,_key(f.name))
+  out.push_byte(':')
+  if f.type.has_close:
+   if f.type.kind=="opt":
+    if item=f.get(value): _owned(out,&item)?
+   else: _owned(out,f.ptr(value))?
+  else: _write(out,f.get(value))?
+ out.push_byte('}')
+
+_owned<T>(out *Buf,value const *T)!badjson uses alloc:
+ if T.type_id==Buf.type_id: _write(out,value.as_str())?
+ elif T.kind=="struct": _record(out,value)?
+ elif T.kind=="opt": _nullable(out,value)?
+ else: comptime_error("Use borrowed fields for Discord arrays")
+
+_nullable<T>(out *Buf,value const *?T)!badjson uses alloc:
+ if T.type_id!=Buf.type_id: comptime_error("Use borrowed fields for nullable Discord objects")
+ start=out.len
+ serde.to_json(value,out)
+ str.is_utf8(out.as_str()[start..]) else badjson
+
+/// Optional fields set to none are omitted. Use ? ?T for a separately nullable field.
+body<T>(value T) Buf!badjson uses alloc:
+ out=str.buf_with_cap(128)
+ _write(&out,value)?
+ out
+
+_pair<T>(pairs *url.Query,name str,value T) uses alloc:
+ if T.kind=="opt":
+  if x=value: _pair(pairs,name,x)
+ elif T.kind=="array"||T.kind=="slice":
+  for x in value: _pair(pairs,name,x)
+ elif T.type_id==Buf.type_id||T.kind=="str": pairs.add(name,value)
+ elif T.kind=="uint": pairs.add_u64(name,value as uint)
+ elif T.kind=="int": pairs.add_i64(name,value as int)
+ elif T.kind=="bool": pairs.add_bool(name,value)
+ else: comptime_error("Discord query parameters must be text, integers or booleans")
+
+/// Encode optional query parameters. Arrays and slices repeat the same key.
+query<T>(params T) Buf uses alloc:
+ if T.kind!="struct"||T.type_id==Buf.type_id: comptime_error("Pass a QQ record to query")
+ out=str.buf_new()
+ pairs=url.query(&out)
+ for f in T.fields:
+  name=_key(f.name)
+  if f.type.type_id==Buf.type_id: pairs.add(name,f.get(params).as_str())
+  elif f.type.kind=="opt"&&f.type.has_close:
+   if x=f.get(params): pairs.add(name,x)
+  else: _pair(&pairs,name,f.get(params))
+ out
+
+// An explicit JSON null sets the outer layer of a nested optional.
+_present<T>(raw str,slot const *?T) ?T!serde.SerdeErr uses alloc:
+ if raw=="null":
+  if T.kind=="opt":
+   inner T=none
+   return inner
+  return none
+ value=project<T>(raw)?
+ value
+
+// Dynamically indexed writes to owned array elements require an initialized array.
+_empty<T>() T:
+ value T
+ value
+
+/// Read a subset of a Discord object. Only optional fields may be absent.
+project<T>(raw str) T!serde.SerdeErr uses alloc:
+ if T.kind=="opt":
+  slot T
+  _present(raw,&slot)?
+ elif T.kind=="struct"&&T.type_id!=Buf.type_id:
+  out T=.{}
+  seen=0
+  extra=if T.field_count>64: str.repeat("\0",T.field_count-64) else: str.buf_new()
+  it=json.obj_iter(raw)
+  escaped Buf
+  while pair=it.next():
+   attr,value=pair
+   name=fields.name(attr,&escaped) else badjson
+   for i,f in T.fields:
+    if name==_key(f.name):
+     if i<64:
+      seen&(1<<i)==0 else badjson
+      seen|=1<<i
+     else:
+      extra[i-64]==0 else badjson
+      extra[i-64]=1
+     f.get(out)=project<f.type>(value)?
+     break
+  it.ok() else badjson
+  for i,f in T.fields if f.type.kind!="opt":
+   if i<64: seen&(1<<i)!=0 else missing
+   else: extra[i-64]!=0 else missing
+  out
+ elif T.kind=="array":
+  out=_empty<T>()
+  it=json.arr_iter(raw)
+  for i..out.len:
+   item=it.next() else badjson
+   out[i]=project(item)?
+  it.next()==none&&it.ok() else badjson
+  out
+ else: serde.from_json<T>(raw)?
+
+struct _Account: id str,username Buf,avatar ?Buf
+struct _Change: type_ uint,user _Account,nick ? ?Buf,mute ?bool
+struct _Page: data _Change[1],after ? ?_Account
+
+test "optional fields preserve absent and explicit null while keeping required fields strict":
+ raw="{\"type\":1,\"user\":{\"id\":\"18446744073709551615\",\"username\":\"A\\u2602\"},\"nick\":null}"
+ x=project<_Change>(raw)?
+ assert(x.type_==1&&x.user.id=="18446744073709551615"&&x.user.username=="A☂")
+ assert(x.mute==none&&x.nick!=none&&x.nick?==none)
+ assert(body(x)?=="{\"type\":1,\"user\":{\"id\":\"18446744073709551615\",\"username\":\"A☂\"},\"nick\":null}")
+ for bad in ["{\"type\":1,\"\\u0074ype\":2}","{\"type\":1}tail","{\"user\":{\"id\":\"a\",\"username\":\"x\"},\"type\":0,\"mute\":1}"]:
+  _=project<_Change>(bad) !_: continue
+  assert(false)
+ page=f"{{\"data\":[{raw}],\"after\":{{\"id\":\"1\",\"username\":\"abc\"}}}}"
+ cursor=project<_Page>(page)?
+ assert(cursor.data[0].type_==1&&cursor.after!=none)
+ duplicate=f"{{\"data\":[{raw}],\"after\":{{\"id\":\"1\",\"username\":\"abc\",\"\\u0069d\":\"2\"}}}}"
+ _=project<_Page>(duplicate) !badjson:
+  _=project<_Change>("{\"type\":1}") !missing: return
+ assert(false)
+
+struct _Member: nick ? ?str,mute ?bool,flags ?uint,roles ?const []str
+struct _Search: content ?str,author_id const []str,limit uint,include_nsfw ?bool,before ?str
+
+test "sparse updates distinguish omitted fields, null, empty collections, zero and false":
+ edit=_Member{}
+ assert(body(edit)?=="{}")
+ clear ?str=none
+ edit.nick=clear
+ edit.mute=false
+ edit.flags=0
+ edit.roles=[]
+ assert(body(edit)?=="{\"nick\":null,\"mute\":false,\"flags\":0,\"roles\":[]}")
+ new_name ?str=""
+ edit.nick=new_name
+ raw=body(edit)?
+ assert(json.obj_get(raw,"nick")=="\"\"")
+ assert(query(_Search{content="A + B" author_id=["1","2"] limit=0 include_nsfw=false})=="content=A%20%2B%20B&author_id=1&author_id=2&limit=0&include_nsfw=false")
+ invalid ?Buf=str.buf_from("\xff")
+ bad=_Change{nick=invalid}
+ _=body(bad) !badjson: return
+ assert(false)

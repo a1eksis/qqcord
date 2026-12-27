@@ -1,0 +1,92 @@
+/// Test the package and guide examples from a fresh application without grants.
+import common: entries,run
+import spec: field
+import std/fs
+import std/glob
+import std/os
+import std/owned_set
+import std/path
+import std/str
+
+_routes(info str) uint!io|exec|limit|failed uses io alloc:
+ raw=os.exec_output(["qq","s","--pub","--json","src/routes.qq"])?
+ modules=entries(raw,"modules")
+ fns=entries(modules.next() else failed,"fns")
+ missing=owned_set.new()
+ while f=fns.next(): _=missing.add(f"routes.{field(f,"name")}")
+ count=missing.len()
+ sigs=entries(info,"sigs")
+ while s=sigs.next():
+  if !str.starts_with(s,"\"routes."): continue
+  name,_=str.split_once(s[1..],"(") else failed
+  if !missing.remove(name):
+   eputs(f"Unexpected installed route {name}")
+   fail failed
+ for name in missing: eputs(f"Missing installed route {name}")
+ count>0&&missing.is_empty()&&sigs.ok()&&fns.ok() else failed
+ count
+
+_examples(app str) uint!io|open|read|write|failed uses io alloc:
+ for pair in [("app","main"),("gateway","dm")]:
+  sample,target=pair
+  file=f"examples/{sample}.qq"
+  src=fs.read_all(file)?
+  code=str.replace_all(src,"import src/","import qqcord/")
+  dest=f"{app}/src/{target}.qq"
+  fs.write_all(dest,code)?
+ dir=f"{app}/guides"
+ fs.make_dir(dir)?
+ docs=glob.walk("docs","*.md",1)?
+ docs.push(str.buf_from("README.md"))
+ docs.push(str.buf_from("ai.txt"))
+ count=0
+ for file in docs.iter_ref():
+  src=fs.read_all(file.as_str())?
+  code=str.buf_new()
+  inside=false
+  n=0
+  for line in str.lines(src):
+   if !inside: inside=line=="```qq"
+   elif str.starts_with(line,"```"):
+    n++
+    count++
+    dest=f"{dir}/{path.stem(file.as_str())}_{n}.qq"
+    fs.write_all(dest,code)?
+    code.clear()
+    inside=false
+   else: code.push_line(line)
+  !inside else failed
+ count
+
+_qq(prefix,cmd const []str,files ?const []Buf=none)!failed uses alloc io:
+ args Vec<str>=[]
+ args.extend_slice(prefix)
+ args.extend_slice(cmd)
+ if paths=files:
+  for i..paths.len: args.push(paths[i].as_str())
+ run(args)?
+
+verify(source str)!io|open|read|write|exec|limit|failed uses io alloc:
+ root=fs.temp_dir_new("qqcord-consumer-")?
+ defer: fs.remove_all(root) !_: eputs("Cannot remove test application")
+ home=f"QQ_HOME={root}/home"
+ cache=f"QQ_CACHE={root}/packages"
+ run(["env","-C",root.as_str(),home.as_str(),cache.as_str(),"qq","init","consumer"])?
+ app=f"{root}/consumer"
+ prefix=["env","-C",app.as_str(),home.as_str(),cache.as_str(),"qq"]
+ _qq(prefix,["add",source])?
+ _qq(prefix,["sync","--locked"])?
+ _qq(prefix,["pkg-verify"])?
+ manifest=f"{app}/qq.toml"
+ deps=fs.read_all(manifest)?
+ !str.contains(deps,"[allow-unsafe]") else failed
+ info=os.exec_output(["env","-C",app.as_str(),home.as_str(),cache.as_str(),"qq","info","qqcord","--json"])?
+ routes=_routes(info)?
+ count=_examples(app)?
+ files=glob.walk(app,"{src,guides}/*.qq",2)?
+ files.len==count+2&&count>0 else failed
+ _qq(prefix,["check","--warn-leaks"],files[..])?
+ _qq(prefix,["test","--fail-only","-t","interp","--strict-borrows"],files[..])?
+ _qq(prefix,["build","-t","native","--release","-o","bot","src/main.qq"])?
+ run(["env","-C",app.as_str(),"./bot","help"])?
+ puts(f"Verified {routes} installed routes, the QQ starter, DM bot and {count} guide examples")

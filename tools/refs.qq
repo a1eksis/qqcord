@@ -1,0 +1,58 @@
+/// Hash relative names and contents, independent of archive metadata.
+import common
+import spec
+import std/crypto
+import std/fs
+import std/owned_map
+import std/str
+
+openapi(file str) Buf uses io net alloc:
+ url=f"https://raw.githubusercontent.com/discord/discord-api-spec/{spec.COMMIT}/specs/openapi.json"
+ common.source(file,url,"151e5dccfa5e3d111fe869c8f13859f17366c40513e7322106357cf38765ead3")
+
+_collect(root,suffix,digest str) owned_map.OwnedStrMap<Buf>!io|open|read|failed uses io alloc:
+ recursive=suffix==".mdx"
+ files=if recursive: fs.walk_dir(root)? else: fs.list_dir(root)?
+ // The reference digest sorts by path component, as returned by walk_dir.
+ if !recursive: files.sort_names()
+ out=owned_map.new<Buf>()
+ hash=crypto.sha256_init()
+ for path,kind in files.iter():
+  if kind!=fs.PK_FILE||!str.ends_with(path,suffix)||str.ends_with(path,"_test.go"): continue
+  name=if recursive: path[root.len+1..] else: path
+  file=f"{root}/{name}"
+  raw=fs.read_all(file)?
+  hash.update_str(name)
+  hash.update_str("\0")
+  hash.update_str(raw)
+  hash.update_str("\0")
+  out.set(name,raw)
+ sum=hash.finish_bytes()
+ if crypto.hex_encode_str(sum[..])!=digest:
+  eputs(f"Unexpected reference files under {root}")
+  fail failed
+ out
+
+files(root,repo,commit,digest str) owned_map.OwnedStrMap<Buf>!io|open|read|failed uses io alloc:
+ docs=repo=="discord/discord-api-docs"
+ suffix=if docs: ".mdx" else: ".go"
+ part=if docs: "discord-api-docs/developers" else: "discordgo"
+ if root!="":
+  local=f"{root}/{part}"
+  return _collect(local,suffix,digest)?
+ tmp=fs.temp_dir_new("qqcord-ref-")?
+ defer: fs.remove_all(tmp) !_: eputs("Cannot remove reference directory")
+ dir=tmp.as_str()
+ url=f"https://github.com/{repo}.git"
+ common.run(["git","-C",dir,"init","-q"])?
+ common.run(["git","-C",dir,"remote","add","origin",url.as_str()])?
+ if docs:
+  // Keep the 3 MiB developer pages and skip the rest of the media repository.
+  common.run(["git","-C",dir,"config","remote.origin.promisor","true"])?
+  common.run(["git","-C",dir,"config","remote.origin.partialclonefilter","blob:none"])?
+  common.run(["git","-C",dir,"sparse-checkout","set","--cone","developers"])?
+ common.run(["git","-C",dir,"fetch","-q","--depth=1",if docs: "--filter=blob:none" else: "--no-tags","origin",commit])?
+ common.run(["git","-C",dir,"checkout","-q","--detach",commit])?
+ if !docs: return _collect(dir,suffix,digest)?
+ local=f"{dir}/developers"
+ _collect(local,suffix,digest)?

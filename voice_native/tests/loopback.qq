@@ -1,0 +1,184 @@
+/// Two real QQ clients, an ephemeral TLS identity and Discord's external MLS sender.
+import peer
+import relay
+import sender
+import std/bytes
+import std/ed25519
+import std/http
+import std/json
+import std/net
+import std/par
+import std/serde
+import std/str
+import std/tls13
+import std/tls_net
+import std/ws
+
+const _AES="aead_aes256_gcm_rtpsize"
+
+struct _Server: listen net.TcpListener,seed,pk byte[32]
+struct _Client: tls tls_net.TlsStream,media relay.Peer,seq uint,heartbeat bool
+
+_Server.accept() tls_net.TlsStream!net uses io net alloc:
+ listen.poll_read(4000) else net
+ tcp=listen.accept()?
+ hs=tls_net.server_start_timeout(&tcp,seed[..] as str,pk[..] as str,tls13.GROUP_X25519,3000) !_: fail net
+ tls=tls_net.server_finish_timeout(tcp,&hs,3000) !_: fail net
+ wire=str.buf_new()
+ _=tls.read_record_timeout(&wire,3000) !_: fail net
+ req=http.parse_req_buf(wire,0) !_: fail net
+ assert(req.method()=="GET"&&req.path()=="/?v=8"&&req.header("Upgrade")=="websocket")
+ key=req.header("Sec-WebSocket-Key") else net
+ response=str.buf_new()
+ ws.server_handshake_resp(key,&response)
+ tls.write_all_timeout(response,3000) !_: fail net
+ tls
+
+_Client.send(op byte,data str)!net uses net alloc io:
+ wire=str.buf_new()
+ ws.encode_server_frame(true,op,data,&wire)
+ tls.write_all_timeout(wire,3000) !_: fail net
+
+_Client.text(op uint,data str,numbered bool=false)!net uses net alloc io:
+ msg=json.object()
+ msg.add_u64("op",op)
+ msg.add_raw("d",data)
+ if numbered:
+  seq++
+  msg.add_u64("seq",seq)
+ send(ws.OP_TEXT,msg.finish())?
+
+_Client.binary(op byte,data str,transition bool=false)!net uses net alloc io:
+ seq++
+ buf=str.buf_new()
+ buf.push_byte((seq>>8) as byte)
+ buf.push_byte(seq as byte)
+ buf.push_byte(op)
+ if transition: buf.push("\x00\x07")
+ buf.push(data)
+ send(ws.OP_BIN,buf)?
+
+_number(data,key str) uint!net:
+ str.parse_u64_strict(json.obj_get(data,key) else net) !_: fail net
+
+// Each client write is one small masked frame in a single TLS record.
+_Client.read() (uint,Buf)!net uses net alloc io:
+ wire=str.buf_new()
+ n=tls.read_record_timeout(&wire,3000) !_: fail net
+ frame,used=ws.decode_client_frame(wire) !_: fail net
+ assert(frame.fin&&used==n)
+ data=frame.payload.as_str()
+ if frame.opcode==ws.OP_CLOSE:
+  assert(bytes.read_u16_be(data,0)==1000)
+  return (1000,str.buf_new())
+ if frame.opcode==ws.OP_BIN: return (data[0] as uint,str.buf_from(data[1..]))
+ assert(frame.opcode==ws.OP_TEXT)
+ op=_number(data,"op")?
+ d=json.obj_get(data,"d") else net
+ if op==3:
+  assert(_number(d,"seq_ack")?<=seq)
+  text(6,d)?
+  heartbeat=true
+ (op,str.buf_from(d))
+
+_Client.expect(want uint) Buf!net uses alloc net io:
+ while true:
+  op,d=read()?
+  if op==3: continue
+  assert(op==want)
+  return d
+
+_Client.login(resume bool)!net uses alloc net io:
+ id=media.id
+ d=expect(if resume: 7 else: 0)?
+ assert(json.obj_get(d,"server_id")=="\"1\""&&json.obj_get(d,"token")=="\"test\"")
+ sid=json.obj_get_str(d,"session_id") else net
+ assert(sid==f"session-{id}")
+ text(8,"{\"v\":8,\"heartbeat_interval\":500}")?
+ if resume:
+  assert(_number(d,"seq_ack")?==seq)
+  text(9,"null")?
+ else:
+  user=json.obj_get_str(d,"user_id") else net
+  assert(user==f"{id}"&&_number(d,"max_dave_protocol_version")?==1)
+
+_Server.start(udp *relay.Relay,id uint,credentials str) _Client!net|rand uses net alloc io:
+ c=_Client{tls=accept()? media=relay.peer(id)?}
+ c.login(false)?
+ ready=f"{{\"ssrc\":{id},\"ip\":\"127.0.0.1\",\"port\":{udp.port},\"modes\":[\"aead_xchacha20_poly1305_rtpsize\",\"{_AES}\"]}}"
+ c.text(2,ready)?
+ udp.discover(&c.media)?
+ selected=c.expect(1)?
+ assert(selected==f"{{\"protocol\":\"udp\",\"data\":{{\"address\":\"127.0.0.1\",\"port\":{c.media.port()},\"mode\":\"{_AES}\"}}}}")
+ c.text(11,"{\"user_ids\":[\"100\",\"200\"]}",true)?
+ c.binary(25,credentials)?
+ key=serde.to_json_buf(&c.media.key)
+ desc=f"{{\"mode\":\"{_AES}\",\"dave_protocol_version\":1,\"secret_key\":{key}}}"
+ c.text(4,desc)?
+ c
+
+_Client.activate(other uint)!net uses alloc io net:
+ ack=expect(23)?
+ assert(_number(ack,"transition_id")?==7)
+ speaking=f"{{\"user_id\":\"{other}\",\"ssrc\":{other},\"speaking\":1}}"
+ text(5,speaking,true)?
+ text(22,"{\"transition_id\":7}",true)?
+
+_Client.speaking(mask uint)!net uses io net alloc:
+ d=expect(5)?
+ assert(_number(d,"ssrc")?==media.id&&_number(d,"speaking")?==mask)
+
+_Client.quiet()!net uses io net alloc:
+ wants=expect(15)?
+ assert(_number(wants,"any")?==100&&_number(wants,"42")?==0)
+ speaking(1)?
+ speaking(0)?
+ // The client changes its subscription only after actually decoding all six packets.
+ done=expect(15)?
+ assert(_number(done,"any")?==0&&_number(done,"42")?==100)
+ if !heartbeat:
+  op,_=read()?
+  assert(op==3&&heartbeat)
+
+_Client.resume(server *_Server)!net uses io net alloc:
+ send(ws.OP_CLOSE,"\x0f\xaf")?
+ fresh=server.accept()?
+ drop_val(&tls)
+ tls=fresh
+ login(true)?
+
+_Client.finish()!net uses io net alloc:
+ speaking(1)?
+ speaking(0)?
+ _=expect(1000)?
+
+main()!net|rand|thread|badlen|badtag uses alloc net io sync:
+ s=_Server{listen=net.listen("127.0.0.1",0)?}
+ ed25519.keygen(s.seed[..],s.pk[..])?
+ udp=relay.open(s.listen.fd)?
+ port=s.listen.port()?
+ f=sender.new()
+ defer: sender.close(f)
+ credentials=sender.credentials(f)
+ left=par.go(peer.run,peer.Job{100,port,s.pk})?
+ a=s.start(&udp,100,credentials)?
+ right=par.go(peer.run,peer.Job{200,port,s.pk})?
+ b=s.start(&udp,200,credentials)?
+ _=a.expect(26)?
+ proposal=sender.proposal(f,b.expect(26)?)
+ a.binary(27,proposal)?
+ commit,welcome=sender.split(f,a.expect(28)?)
+ a.binary(29,commit,true)?
+ b.binary(30,welcome,true)?
+ a.activate(200)?
+ b.activate(100)?
+ udp.burst(&a.media,&b.media)?
+ a.quiet()?
+ b.quiet()?
+ a.resume(&s)?
+ b.resume(&s)?
+ udp.burst(&a.media,&b.media)?
+ a.finish()?
+ b.finish()?
+ assert(left.join()&&right.join())
+ puts("PASS Voice Gateway v8, UDP, DAVE, heartbeat, resume and 24 Opus packets")

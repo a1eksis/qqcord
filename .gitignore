@@ -5,7 +5,6 @@
 .qq/
 build/
 *.dSYM/
-__pycache__/
 *.wal
 /bot
 /qqcord-gateway

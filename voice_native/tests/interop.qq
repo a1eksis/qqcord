@@ -1,78 +1,22 @@
-/// Link Discord's external_sender test target. The executable also drives the WSS fixture.
 import src/lib as native
 import std/bytes
-import std/encoding
-import std/io
 import std/str
-
-pkg extern struct DAVEExternalSenderHandle_s
-extern "daveExternalSenderCreate" _create(group uint) *DAVEExternalSenderHandle_s uses mem
-extern "daveExternalSenderDestroy" _destroy(sender *DAVEExternalSenderHandle_s) uses mem
-extern "daveExternalSenderGetMarshalledExternalSender" _credentials(sender *DAVEExternalSenderHandle_s,out **byte,n *uint) uses mem
-extern "daveExternalSenderProposeAdd" _add(sender *DAVEExternalSenderHandle_s,epoch word,key const *byte,n uint,out **byte,len *uint) uses mem
-extern "daveExternalSenderSplitCommitWelcome" _split(sender *DAVEExternalSenderHandle_s,msg const *byte,n uint,commit **byte,cn *uint,welcome **byte,wn *uint) uses mem
-extern "daveFree" _free(data *byte) uses mem
-
-_cred(handle *DAVEExternalSenderHandle_s) Buf uses alloc:
- trust:
-  out=0 as *byte
-  n=0
-  _credentials(handle,&out,&n)
-  defer: _free(out)
-  assert(n>0)
-  str.buf_from(out[..n] as str)
-
-_proposal(handle *DAVEExternalSenderHandle_s,key Buf) Buf uses alloc:
- trust:
-  out=0 as *byte
-  n=0
-  _add(handle,0,key.ptr,key.len,&out,&n)
-  defer: _free(out)
-  assert(n>0)
-  str.buf_from(out[..n] as str)
-
-_pair(handle *DAVEExternalSenderHandle_s,msg Buf) (Buf,Buf) uses alloc:
- trust:
-  commit=0 as *byte
-  welcome=0 as *byte
-  cn=0
-  wn=0
-  _split(handle,msg.ptr,msg.len,&commit,&cn,&welcome,&wn)
-  defer: _free(commit)
-  defer: _free(welcome)
-  assert(cn>0&&wn>0)
-  (str.buf_from(commit[..cn] as str),str.buf_from(welcome[..wn] as str))
-
-_input() Buf!read|bad_base64 uses io alloc:
- line=io.read_line()? else read
- encoding.b64_decode(line)?
-
-main()!read|bad_base64 uses io alloc:
- s=trust {_create(33)}
- defer: trust {_destroy(s)}
- puts(encoding.b64_encode(_cred(s)))
- io.flush()
- key=_input()?
- puts(encoding.b64_encode(_proposal(s,key)))
- io.flush()
- msg=_input()?
- commit,welcome=_pair(s,msg)
- puts(f"{encoding.b64_encode(commit)} {encoding.b64_encode(welcome)}")
+import sender
 
 test "libdave joins two users, activates a coordinated epoch and authenticates a frame":
  a=native.media()?
  b=native.media()?
- s=trust {_create(33)}
- defer: trust {_destroy(s)}
- sender=_cred(s)
- assert(a.external_sender(sender)&&b.external_sender(sender))
+ s=sender.new()
+ defer: sender.close(s)
+ credentials=sender.credentials(s)
+ assert(a.external_sender(credentials)&&b.external_sender(credentials))
  assert(a.recognize(200,true)&&b.recognize(100,true))
  ka=a.key_package(100,33,1)?
  kb=b.key_package(200,33,2)?
  assert(ka.len>0&&kb.len>0)
- proposal=_proposal(s,kb)
+ proposal=sender.proposal(s,kb)
  msg=a.proposals(proposal)?
- commit,welcome=_pair(s,msg)
+ commit,welcome=sender.split(s,msg)
  assert(a.prepare(7,false,commit)==1)
  assert(b.prepare(7,true,welcome)==1)
  assert(!a.activate(8)&&a.activate(7)&&b.activate(7))
@@ -85,7 +29,7 @@ test "libdave joins two users, activates a coordinated epoch and authenticates a
  count=b.decrypt(100,wire,plain[..])
  assert(count==opus.len&&bytes.eq(plain[..count],opus))
  assert(b.decrypt(100,wire,plain[..])==0)
- // Exercise both ends of the bridge at its Opus frame and buffer limits.
+ // Exercise both ends of the driver at its Opus frame and buffer limits.
  full=str.repeat("\x6b",1276)
  assert(a.encrypt(full,packet[..])==0&&a.encrypt(opus,packet[..3])==0)
  n=a.encrypt(full.as_str()[..1275],packet[..])

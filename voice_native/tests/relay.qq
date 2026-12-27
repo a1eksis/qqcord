@@ -1,0 +1,98 @@
+/// Test-only IPv4 relay. Replace the datagram calls when std/net ships UDP.
+import std/_tls_aes as aes
+import std/bytes
+import std/net
+import std/rand
+
+extern "socket" _socket(family,kind,protocol i32) i32 uses mem net
+extern "bind" _bind(fd i32,addr const *byte,size word) i32 uses mem net
+extern "getsockname" _addr(fd i32,addr *byte,size *word) i32 uses mem net
+extern "recvfrom" _receive(fd i32,data *byte,length uint,flags i32,addr *byte,size *word) int uses mem net
+extern "sendto" _sendto(fd i32,data const *byte,length uint,flags i32,addr const *byte,size word) int uses mem net
+
+struct Peer: id,sent uint,addr byte[16],key byte[32]
+struct Relay: _fd int,port uint,_poll net.Poller
+
+peer(id uint) Peer!rand uses io:
+ p=Peer{id=id}
+ rand.fill_random(p.key[..])?
+ p
+
+Peer.port() uint: bytes.read_u16_be(addr[..],2)
+
+open(listener int) Relay!net uses io net alloc:
+ // Reuse the TCP listener's loopback address layout on Darwin and Linux.
+ addr byte[16]
+ size word=16
+ trust:
+  _addr(listener as i32,addr.ptr,&size)==0&&size==16 else net
+  bytes.write_u16_be(addr[..],2,0)
+  fd=_socket(2,2,0)
+  fd>=0 else net
+  if _bind(fd,addr.ptr,16)!=0||_addr(fd,addr.ptr,&size)!=0:
+   _=close_fd(fd as uint)
+   fail net
+  poll=net.poller()
+  poll.add(fd as int,net.POLL_IN)
+  Relay{fd as int,bytes.read_u16_be(addr[..],2),poll}
+
+Relay.close() uses alloc io:
+ _poll.close()
+ _=close_fd(_fd as uint)
+
+Relay._recv() (byte[2081],uint,byte[16])!net uses alloc net io:
+ data byte[2081]
+ _poll.wait(3000)?>0 else net
+ addr byte[16]
+ size word=16
+ n=trust {_receive(_fd as i32,data.ptr,data.len,0,addr.ptr,&size)}
+ n>0&&size==16 else net
+ (data,n as uint,addr)
+
+Relay._send(data byte[2081],size uint,addr byte[16])!net uses net:
+ n=trust {_sendto(_fd as i32,data.ptr,size,0,addr.ptr,16)}
+ n==size as int else net
+
+Relay.discover(p *Peer)!net uses net alloc io:
+ data,n,addr=_recv()?
+ assert(n==74&&bytes.read_u16_be(data[..],0)==1&&bytes.read_u16_be(data[..],2)==70)
+ assert(bytes.read_u32_be(data[..],4)==p.id)
+ p.addr=addr
+ bytes.write_u16_be(data[..],0,2)
+ _=bytes.copy_slice(data[8..],"127.0.0.1")
+ bytes.write_u16_be(data[..],72,p.port())
+ _send(data,74,addr)?
+
+// Check continuity across resume, then relay only the first six packets from each peer.
+Relay._rtp(src,dest *Peer,packet bytes,addr byte[16])!net|badlen|badtag uses net:
+ assert(src.addr==addr&&bytes.read_u32_be(packet,8)==src.id)
+ assert(bytes.read_u16_be(packet,0)==0x8078&&bytes.read_u16_be(packet,2)==src.sent)
+ assert(bytes.read_u32_be(packet,4)==src.sent*960&&bytes.read_u32_be(packet,packet.len-4)==src.sent)
+ nonce byte[12]
+ bytes.write_u32_be(nonce[..],0,src.sent)
+ src.sent++
+ frame byte[2048]
+ end=packet.len-20
+ n=end-12
+ wire=packet as str
+ aes.open(src.key[..] as str,nonce[..] as str,wire[..12],wire[12..end],wire[end..end+16],frame[..n])?
+ assert(n>3&&bytes.read_u16_be(frame[..],n-2)==0xfafa)
+ if src.sent>6: return
+ bytes.write_u32_be(nonce[..],0,1_000_000+src.sent)
+ data byte[2081]
+ _=bytes.copy_slice(data[..12],packet[..12])
+ tag byte[16]
+ aes.seal(dest.key[..] as str,nonce[..] as str,wire[..12],frame[..n] as str,data[12..end],tag[..])?
+ _=bytes.copy_slice(data[end..],tag[..])
+ _=bytes.copy_slice(data[end+16..],nonce[..4])
+ _send(data,packet.len,dest.addr)?
+
+Relay.burst(a,b *Peer)!net|badlen|badtag uses net alloc io:
+ expected=a.sent+6
+ while a.sent+b.sent<expected*2:
+  packet,n,addr=_recv()?
+  if n==8: continue
+  assert(32<n<=2080)
+  if addr==a.addr: _rtp(a,b,packet[..n],addr)?
+  else: _rtp(b,a,packet[..n],addr)?
+ assert(a.sent==expected&&b.sent==expected)

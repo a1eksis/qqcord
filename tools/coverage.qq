@@ -1,0 +1,81 @@
+/// Record QQ function entries in a disposable copy. The package never imports the probe.
+import common: entries,symbols
+import spec: field
+import std/fs
+import std/io
+import std/json
+import std/os
+import std/path
+import std/str
+
+// One short write per entry keeps markers intact across native worker threads.
+const _PROBE="extern \"write\" _write(fd i32,addr const *byte,n uint) int uses mem\npkg hit(mark str) bool: trust { _write(2,mark.ptr,mark.len)==mark.len as int }\n"
+
+_instrument(dir,raw str,names *Vec<Buf>)!open|read|write|signature|badint uses alloc io:
+ modules=entries(raw,"modules")
+ while m=modules.next():
+  module=field(m,"name")
+  file=f"{dir}/src/{module}.qq"
+  src=fs.read_all(file)?
+  lines=str.split_byte(src,'\n')
+  out=str.buf_from("import _coverage\n")
+  pos=0
+  funcs=entries(m,"fns")
+  while f=funcs.next():
+   name=field(f,"name")
+   if name=="main": continue
+   n=str.parse_u64_strict(json.obj_get(f,"line") else signature)?
+   pos<n<=lines.len&&json.obj_get(f,"req")==none else signature
+   while pos+1<n:
+    out.push_line(lines[pos])
+    pos++
+   header,tail=str.split_once(lines[pos],":") else signature
+   out.push_line(f"{header} req _coverage.hit(\"qqcord-hit {names.len}\\n\"):{tail}")
+   names.push(f"{module}.{name}")
+   pos++
+  tail=str.join(lines[pos..],"\n")
+  out.push(tail)
+  fs.write_all(file,out)?
+ probe=f"{dir}/src/_coverage.qq"
+ fs.write_all(probe,_PROBE)?
+
+run(lib,fixture str)!io|open|read|write|signature|badint|exec|limit|failed uses io alloc:
+ dir=fs.temp_dir_new("qqcord-coverage-")?
+ defer: fs.remove_all(dir) !_: eputs("Cannot remove coverage directory")
+ voice=lib!=""
+ root=if voice: "voice_native" else: "."
+ for part in ["src","tests","qq.toml"]:
+  src=path.join(root,part)
+  dest=path.join(dir,part)
+  if part=="qq.toml": fs.copy_file(src,dest)?
+  else: fs.copy_dir(src,dest)?
+ source=path.join(root,"src")
+ raw=symbols(source,false)?
+ names=Vec<Buf>{}
+ _instrument(dir,raw,&names)?
+ d=dir.as_str()
+ dirs=f"{lib}:{fixture}"
+ ld=f"LD_LIBRARY_PATH={dirs}"
+ dyld=f"DYLD_LIBRARY_PATH={dirs}"
+ args Vec<str>=["env","-C",d]
+ if voice: args.extend_slice([ld.as_str(),dyld.as_str()])
+ args.extend_slice(["qq","test","--fail-only","-t","native"])
+ if voice: args.extend_slice(["-L",lib,"-L",fixture,"-l","external_sender","src/lib.qq","tests/interop.qq"])
+ else: args.extend_slice(["src","tests"])
+ result=os.capture(args,max_bytes=64*1024*1024)?
+ io.print(result.stdout)
+ seen=str.repeat("\0",names.len)
+ for line in str.lines(result.stderr):
+  if !str.starts_with(line,"qqcord-hit "):
+   eputs(line)
+   continue
+  idx=str.parse_u64_strict(line[11..])?
+  idx<seen.len else failed
+  seen[idx]=1
+ result.ok()&&names.len>0 else failed
+ hits=0
+ for i..names.len:
+  if seen[i]!=0: hits++
+  else: eputs(f"miss {names[i]}")
+ puts(f"Native function coverage {hits}/{names.len}")
+ hits==names.len else failed

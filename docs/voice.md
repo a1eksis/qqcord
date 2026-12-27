@@ -2,11 +2,15 @@
 
 `qqcord/voice` handles [Voice Gateway v8](https://docs.discord.com/developers/topics/voice-connections), UDP discovery, authenticated RTP and [DAVE](https://daveprotocol.com/) transitions. Audio is stereo Opus at 48 kHz. Bring an encoder or decoder for PCM.
 
-The optional [voice_native](../voice_native) package provides POSIX UDP and Discord's libdave C API. The main package has no native dependencies or unsafe grants. The driver targets macOS and Linux and uses QQ 0.8.20's native backend. It installs a process-wide quiet log sink for libdave because the default sink prints MLS traffic.
+The optional [voice_native](../voice_native) package is written in QQ and calls POSIX sockets and Discord's libdave directly. The main package has no native dependencies or unsafe grants. The driver targets macOS and Linux and uses QQ 0.8.20's native backend. It installs a process-wide quiet log sink for libdave because the default sink prints MLS traffic.
 
-## Build the driver dependency
+## Install libdave
 
-From this checkout, build [Discord's libdave](https://github.com/discord/libdave/tree/b5463c443df74db75a713c775b09a847621e6d62/cpp) with a C++ toolchain, CMake, Make and vcpkg. This build includes Discord's test sender for offline interoperability checks. An existing compatible shared library and headers also work for the bot.
+For a bot, download [Discord’s libdave 1.3.0](https://github.com/discord/libdave/releases/tag/v1.3.0%2Fcpp) for your operating system and CPU. Extract it and set `lib` to the absolute path of the extracted `lib` directory. Add that directory to `DYLD_LIBRARY_PATH` on macOS or `LD_LIBRARY_PATH` on Linux if the loader cannot find the library. You can now [add the driver to your app](#use-with-the-package-manager).
+
+## Build the test dependency
+
+From this checkout, build [Discord's libdave](https://github.com/discord/libdave/tree/b5463c443df74db75a713c775b09a847621e6d62/cpp) with a C++ toolchain, CMake, Make and vcpkg. This build includes Discord's test sender for offline interoperability checks. The prebuilt archive does not contain the test sender.
 
 ```sh
 git clone https://github.com/discord/libdave.git ../libdave
@@ -20,7 +24,6 @@ git -C "$dave" submodule update --init --recursive
 )
 lib="$dave/build"
 fixture="$lib/test/capi"
-export CPATH="$dave/includes"
 export LD_LIBRARY_PATH="$lib:$fixture"
 export DYLD_LIBRARY_PATH="$lib:$fixture"
 ```
@@ -36,16 +39,16 @@ qq d src/voice.qq src/_voice*.qq
   qq test -t native -L "$lib" src/lib.qq &&
   qq test -t native -L "$lib" -L "$fixture" -l external_sender tests/interop.qq
 )
-python3 tools/coverage.py --voice "$lib" "$fixture"
+qq run -t native tools/check.qq -- coverage "$lib" "$fixture"
 ```
 
-For the full [loopback test](../voice_native/tests/loopback.sh), also install Node.js and the OpenSSL command-line tools. The test only binds to loopback. Run this from the repository root.
+Run the [two-client loopback](../voice_native/tests/loopback.qq) from the repository root.
 
 ```sh
-sh voice_native/tests/loopback.sh "$lib" "$fixture"
+qq run -t native tools/check.qq -- voice "$lib" "$fixture"
 ```
 
-The script builds a temporary application against both packages and generates a one-day local CA and server certificate. Only the WebSocket dial address in the temporary copy changes to `127.0.0.1`. Certificate and hostname checks stay enabled. Two QQ clients perform UDP discovery, establish DAVE, exchange encrypted Opus, acknowledge heartbeats and resume. The relay checks all 24 outgoing packets and counter continuity. The script removes the temporary project and keys on exit.
+The runner builds a disposable application against both packages. Its temporary copy of the WebSocket client connects only to loopback and pins the QQ server’s fresh Ed25519 key. This exercises TLS, WebSocket upgrade and voice signaling. The real-channel probe below uses the production certificate and hostname checks. Two clients perform UDP discovery, establish DAVE, exchange encrypted Opus, acknowledge heartbeats and resume. The relay checks all 24 outgoing packets and counter continuity. Each client must decode six packets from the other before the server initiates a reconnect.
 
 ## Use with the package manager
 
@@ -60,11 +63,11 @@ voice_native = { path = "../qqcord/voice_native" }
 voice_native = ["extern", "trust", "mem"]
 ```
 
-Import `qqcord/voice` and `voice_native/lib as native`. Run `qq sync` and `qq pkg-verify`, review the lockfile and build with `qq build -t native -L "$lib" -o bot`. QQ compiles the driver's C source. Deploy libdave alongside the bot or install it in the runtime's library search path. The test sender is only used for verification.
+Import `qqcord/voice` and `voice_native/lib as native`. Run `qq sync` and `qq pkg-verify`, review the lockfile and build with `qq build -t native -L "$lib" -o bot`. Deploy libdave alongside the bot or install it in the runtime's library search path. The test sender is only used for verification.
 
 ## Join, send and receive
 
-The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with a temporary CA for the test. For Discord, omit the third argument to `voice.connect` and use the default trust store.
+The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with an ephemeral public key pinned to the test server. For Discord, omit the third argument to `voice.connect` and use the default trust store.
 
 1. Enable `intents.GUILD_VOICE_STATES`. Start `pending=voice.join(guild,channel,user)?` using decimal strings and the bot's own user ID from `READY.user.id`. Call `conn.voice(guild,channel)?` on the main Gateway.
 2. Feed `pending.update(event.name(),event.data())?` until both matching dispatches arrive. A null endpoint waits for the replacement. On `left` the bot left or moved. Use fresh credentials on every join or move. Never log voice events, tokens or session keys.
@@ -95,8 +98,6 @@ For this standalone example, link the optional driver explicitly from the reposi
 
 ```sh
 out="$(mktemp -d)"
-cc -std=c11 -O2 -c voice_native/src/media.c -o "$out/media.o"
-ar rcs "$out/libvoice_native.a" "$out/media.o"
-qq build -t native -L "$out" -L "$lib" -l voice_native -l dave -o "$out/probe" examples/voice.qq
+qq build -t native -L "$lib" -l dave -l dl -o "$out/probe" examples/voice.qq
 "$out/probe"
 ```

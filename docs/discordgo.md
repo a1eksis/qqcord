@@ -308,6 +308,6 @@ To read a component's `Type`, use `components.parse(raw)?` and inspect `kind`. T
 
 ## Check the index
 
-Run `python3 tools/discordgo.py` to fetch the pinned source or `python3 tools/discordgo.py --source ../discordgo` to check a local copy. The script verifies the digest of the package's non-test Go files, checks each exported name appears exactly once here and verifies the QQ function names in the middle column, including re-exports. For a direct REST call with a literal HTTP method, the script checks that at least one route in the same row uses that method.
+Run `qq run -t native tools/check.qq -- parity` to fetch the pinned sources. For local copies, follow the [offline instructions](testing.md). The [QQ check](../tools/discordgo.qq) verifies the digest of the package's non-test Go files, checks each exported name appears exactly once here and verifies the QQ function names in the middle column, including re-exports. For a direct REST call with a literal HTTP method, the script checks that at least one route in the same row uses that method.
 
 The check excludes unexported receivers, fields, variables, constants, generated handler types and Go interface declarations. The counts measure the inventory. They cannot establish runtime compatibility, account permissions, successful Discord requests or code coverage.

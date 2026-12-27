@@ -1,0 +1,121 @@
+/// Check the migration guide against exported DiscordGo methods and qq's public signatures.
+import common: entries,pattern,read,require,symbols
+import refs
+import spec: field
+import std/map
+import std/owned_map
+import std/owned_set
+import std/str
+
+const _COMMIT="f43dd94faaacd5b163e9e783f14b5bd8be639fc9"
+const _DIGEST="1405a0dc2adebe18f0fb5b060524a3ba94d8cc298ad0d3067997c7f991596233"
+
+_verb(name str) uint:
+ for i,v in ["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS"]:
+  if name==v: return 1<<i
+ 0
+
+_go(root str) owned_map.OwnedStrMap<uint>!io|open|read|failed uses alloc io:
+ files=refs.files(root,"bwmarrin/discordgo",_COMMIT,_DIGEST)?
+ decl=pattern(r"^func (?:\(([^)]+)\) )?([A-Z]\w*)\(")
+ request=pattern("Request(?:Raw|WithBucketID)\\(\"([A-Z]+)\"")
+ exports=owned_map.new<uint>()
+ for file,body in files:
+  current=str.buf_new()
+  for line in str.lines(body.as_str()):
+   if str.starts_with(line,"func "):
+    current.clear()
+    m=decl.captures(line)??continue
+    receiver=m.get(1,line)??""
+    if receiver!="":
+     owner=str.strip_prefix((str.rsplit_once(receiver," ")??("",receiver)).1,"*")
+     if owner==""||!('A'<=owner[0]<='Z'): continue
+     current.push(owner)
+     current.push_byte('.')
+    current.push(m.get(2,line)??"")
+    exports.set(current,0)
+   elif line=="}": current.clear()
+   elif file=="restapi.go"&&str.starts_with(current,"Session."):
+    if call=request.captures(line):
+     verbs=exports.get(current)??0
+     exports.set(current,verbs|_verb(call.get(1,line)??""))
+ exports
+
+// qq s lists original declarations. Include public re-exports under their importing module.
+_public(raw str) owned_set.OwnedStrSet uses alloc io:
+ table=map.new<str,str>()
+ modules=entries(raw,"modules")
+ while m=modules.next(): table.set(field(m,"name"),m)
+ names=owned_set.new()
+ for mod,item in table if !str.starts_with(mod,"_"):
+  fns=entries(item,"fns")
+  while f=fns.next(): _=names.add(f"{mod}.{field(f,"name")}")
+  src=read(field(item,"file"))
+  for line in str.lines(src) if str.starts_with(line,"pub import "):
+   dep,imports=str.split_once(line[11..],": ")??continue
+   source=table.get(dep)??continue
+   public=entries(source,"fns")
+   while f=public.next():
+    name=field(f,"name")
+    owner=(str.split_once(name,".")??(name,"")).0
+    for exported in str.split_by(imports,',') if str.trim(exported)==owner:
+     _=names.add(f"{mod}.{name}")
+ names
+
+_routes() owned_map.OwnedStrMap<uint> uses alloc io:
+ src=read("src/routes.qq")
+ verbs=owned_map.new<uint>()
+ for line in str.lines(src):
+  sig,params=str.split_once(line," Route: bind(\"")??continue
+  name,_=str.split_once(sig,"(")??continue
+  method,_=str.split_once(params,"\"")??continue
+  verbs.set(f"routes.{name}",_verb(method))
+ verbs
+
+run(root str)!io|open|read|exec|limit|failed uses alloc io:
+ go=_go(root)?
+ count=go.len()
+ raw=symbols("src")?
+ targets=_public(raw)
+ methods=_routes()
+ guide=read("docs/discordgo.md")
+ groups=map.str_new()
+ sessions=0
+ checked=0
+ prefix=""
+ for line in str.lines(guide) if str.starts_with(line,"| "):
+  cols=str.split_byte(line,'|')
+  require(cols.len==5,f"Malformed migration row {line}")
+  names=str.trim(cols[1])
+  entry=str.trim(cols[2])
+  if entry=="qqcord":
+   prefix=if names=="Session": "Session." elif names=="State": "State." else: ""
+  if !str.starts_with(names,"`"): continue
+  group=if str.starts_with(entry,"`"): "Mapped" else: (str.split_once(entry," ")??(entry,"")).0
+  require((group in "Mapped","Partial","QQ","Outside","Retired")&&str.trim(cols[3])!="",f"Missing disposition or notes for {names}")
+  qq=str.split_byte(entry,'`')
+  require(qq.len%2==1&&(qq.len>1||!(group in "Mapped","Partial")),f"Invalid target {entry}")
+  verbs=0
+  for i..qq.len if i%2==1:
+   require(targets.has(qq[i]),f"Unknown QQ name {qq[i]}")
+   verbs|=methods.get(qq[i])??0
+  keys=str.split_byte(names,'`')
+  require(keys.len>1&&keys.len%2==1,f"Invalid Go names {names}")
+  for i..keys.len if i%2==1:
+   key=f"{prefix}{keys[i]}"
+   expected=go.get(key)
+   require(expected!=none,f"Unknown or repeated Go name {key}")
+   if verbs!=0&&expected??0!=0:
+    require(verbs&(expected??0)!=0,f"HTTP method mismatch for {key}")
+    checked++
+   _=go.remove(key)
+   if str.starts_with(key,"Session."): sessions++
+   _=groups.inc(group,1)
+ for key,_ in go: eputs(f"Missing DiscordGo name {key}")
+ require(go.is_empty(),"Incomplete migration guide")
+ puts(f"Checked {count} DiscordGo names including {sessions} Session methods and {checked} direct HTTP verbs.")
+ parts=str.buf_new()
+ for label in ["Mapped","Outside","Partial","QQ","Retired"]:
+  if parts.len>0: parts.push(", ")
+  parts.push(f"{label} {groups.get(label)??0}")
+ puts(parts)

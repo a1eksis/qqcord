@@ -23,17 +23,15 @@ The [DiscordGo migration index](discordgo.md) maps 361 names to qqcord and eight
 From this checkout, run
 
 ```sh
-python3 tools/routes.py --check
-python3 tools/parity.py
-python3 tools/discordgo.py
+qq run -t native tools/check.qq -- parity
 ```
 
-The scripts verify pinned source digests. The generated [route checks](../tests/routes_test.qq) construct every URL with sample arguments. The [event checks](../tests/events_test.qq) exercise the production parsers. [Run all checks](testing.md) with `sh tools/check.sh`.
+The QQ tools verify pinned source digests. The generated [route checks](../tests/routes_test.qq) construct every URL with sample arguments. The [event checks](../tests/events_test.qq) exercise the production parsers. [Run all checks](testing.md) with `qq run -t native tools/check.qq`.
 
-Use `python3 tools/routes.py --list` for a machine-readable index of operations and all 552 OpenAPI schemas. Use `--show create_message` or `--show MessageCreateRequest` for an individual contract. For offline use, pass `--spec path/to/specs/openapi.json`. The pinned OpenAPI SHA-256 is `151e5dccfa5e3d111fe869c8f13859f17366c40513e7322106357cf38765ead3`.
+Use `qq run -t native tools/check.qq -- list` for a machine-readable index of operations and all 552 OpenAPI schemas. Use `show create_message` or `show MessageCreateRequest` after `--` for an individual contract. For offline use, append `path/to/specs/openapi.json` to the command. The pinned OpenAPI SHA-256 is `151e5dccfa5e3d111fe869c8f13859f17366c40513e7322106357cf38765ead3`.
 
 ## Limits
 
 These counts measure discovery, wire bindings and selected constants. They do not prove every request body, status, event field, cache transition, rate limit, permission combination or deployment works against Discord. The schema index exposes upstream definitions as JSON. QQ applications choose their own projections. Unknown dispatches pass through and the [cache](state.md) updates only the collections listed there.
 
-The Gateway uses JSON. The optional [voice driver](voice.md) needs POSIX UDP and libdave. See [testing](testing.md) for the opt-in live paths. `tools/coverage.py` measures QQ function entry in an instrumented native build. It does not measure source lines, branches or end-to-end coverage.
+The Gateway uses JSON. The optional [voice driver](voice.md) needs POSIX UDP and libdave. See [testing](testing.md) for the opt-in live paths. `tools/coverage.qq` measures QQ function entry in an instrumented native build. It does not measure source lines, branches or end-to-end coverage.

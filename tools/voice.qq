@@ -1,0 +1,46 @@
+/// Build both packages in a disposable two-client application.
+import common: run
+import std/fs
+import std/str
+
+const _MANIFEST="name = \"voice_check\"\nversion = \"0.1.0\"\nsrc = \"src\"\nentry = \"src/loopback.qq\"\n[deps]\nqqcord = { path = \"../qqcord\" }\nvoice_native = { path = \"../voice_native\" }\n[allow-unsafe]\nvoice_native = [\"extern\", \"trust\", \"mem\"]\n"
+
+check(lib,fixture str)!io|open|read|write|failed uses alloc io:
+ work=fs.temp_dir_new("qqcord-voice-")?
+ defer: fs.remove_all(work) !_: eputs("Cannot remove voice test application")
+ app=f"{work}/app"
+ src=f"{app}/src"
+ fs.mkdir_all(src)?
+ for name in ["qqcord","voice_native"]:
+  dir=f"{work}/{name}"
+  fs.make_dir(dir)?
+  root=if name=="qqcord": "." else: name
+  a=f"{root}/src"
+  b=f"{dir}/src"
+  fs.copy_dir(a,b)?
+  m=f"{root}/qq.toml"
+  n=f"{dir}/qq.toml"
+  fs.copy_file(m,n)?
+ // Pin the test server's fresh Ed25519 key. Never change the checkout's WebPKI path.
+ ws=f"{work}/qqcord/src/_gateway_ws.qq"
+ body=fs.read_all(ws)?
+ dial="tls_net.dial_webpki(host,port,bundle)"
+ str.count(body,dial)==1 else failed
+ pinned=str.replace_all(body,dial,"tls_net.dial_x25519(\"127.0.0.1\",port,bundle,host)")
+ fs.write_all(ws,pinned)?
+ for unit in ["loopback","peer","sender","relay"]:
+  from=f"voice_native/tests/{unit}.qq"
+  target=f"{src}/{unit}.qq"
+  fs.copy_file(from,target)?
+ manifest=f"{app}/qq.toml"
+ fs.write_all(manifest,_MANIFEST)?
+ home=f"QQ_HOME={work}/qq"
+ cache=f"QQ_CACHE={work}/packages"
+ ld=f"LD_LIBRARY_PATH={lib}:{fixture}"
+ dyld=f"DYLD_LIBRARY_PATH={lib}:{fixture}"
+ for cmd in ["sync","locked","pkg-verify","run"]:
+  args Vec<str>=["env","-C",app.as_str(),home.as_str(),cache.as_str(),ld.as_str(),dyld.as_str(),"qq"]
+  if cmd=="locked": args.extend_slice(["sync","--locked"])
+  elif cmd=="run": args.extend_slice(["run","-t","native","-L",lib,"-L",fixture,"-l","external_sender","src/loopback.qq"])
+  else: args.push(cmd)
+  run(args)?

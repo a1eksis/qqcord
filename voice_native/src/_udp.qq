@@ -1,0 +1,94 @@
+/// Connected numeric UDP for 64-bit macOS and Linux until std/net has datagrams.
+
+import std/bytes
+import std/os
+import std/str
+import _ffi: borrow,input,pointer
+
+extern "dlopen" _open(path const *byte,mode i32) *byte uses mem
+extern "dlsym" _symbol(handle *byte,name const *byte) *byte uses mem
+extern "dlclose" _release(handle *byte) i32 uses mem
+extern "inet_pton" _parse(family i32,host const *byte,addr *byte) i32 uses mem net
+extern "socket" _socket(family,kind,protocol i32) i32 uses mem net
+extern "ioctl" _ioctl(fd i32,request uint) i32 uses mem net
+extern "connect" _connect(fd i32,addr const *byte,size word) i32 uses mem net
+extern "close" _close(fd i32) i32 uses mem net
+extern "send" _send(fd i32,addr const *byte,n uint,flags i32) int uses mem net
+extern "recv" _recv(fd i32,addr *byte,n uint,flags i32) int uses mem net
+
+const _EINTR i32=4
+const _SOCK_DGRAM i32=2
+const _SOCK_CLOEXEC i32=0x80000
+const _FIOCLEX=0x20006601
+struct _Errno: get fn() *i32
+
+// Resolve the thread's errno once. QQ 0.8 has no platform selector.
+_errno_address() (uint,bool) uses mem:
+ handle=_open(0 as const *byte,1)
+ if handle as uint==0: return (0,false)
+ defer: _=_release(handle)
+ p=_symbol(handle,"__errno_location\0".ptr)
+ mac=p as uint==0
+ if mac: p=_symbol(handle,"__error\0".ptr)
+ if p as uint==0: return (0,false)
+ (load(&p as const *_Errno).get() as uint,mac)
+
+pkg struct Socket:
+ _thread os.ThreadBound
+ _fd,_again i32
+ _errno *i32
+
+pkg socket() Socket: trust {Socket{_fd=-1 _errno=0 as *i32}}
+
+pkg Socket.close() uses io:
+ if _fd>=0: _=close_fd(_fd as uint)
+
+pkg Socket.connect(host str,port uint) bool uses net:
+ if _fd>=0||host.len==0||host.len>=46||port==0||port>65535||str.index_of_byte(host,0)!=none: return false
+ ip byte[46]
+ _=bytes.copy_slice(ip[..],host)
+ trust:
+  location,mac=_errno_address()
+  if location==0: return false
+  _errno=pointer<i32>(location)
+  _again=if mac: 35 else: 11 // EAGAIN and EWOULDBLOCK coincide on each OS.
+  // sockaddr_in and sockaddr_in6 differ in address offset and total size.
+  addr byte[28]
+  family i32=2
+  size word=16
+  if _parse(family,ip.ptr,&addr[4])!=1:
+   family=if mac: 30 else: 10
+   size=28
+   if _parse(family,ip.ptr,&addr[8])!=1: return false
+  if mac:
+   addr[0]=size as byte
+   addr[1]=family as byte
+  else: bytes.write_u16_le(addr[..],0,family as uint)
+  bytes.write_u16_be(addr[..],2,port)
+  // Linux has SOCK_CLOEXEC. Darwin's FIOCLEX takes no data argument.
+  kind=if mac: _SOCK_DGRAM else: _SOCK_DGRAM|_SOCK_CLOEXEC
+  fd=_socket(family,kind,0)
+  if fd<0: return false
+  if (mac&&_ioctl(fd,_FIOCLEX)<0)||_connect(fd,addr.ptr,size)<0||fd_set_nonblock(fd as int,true)<0:
+   _=_close(fd)
+   return false
+  _fd=fd
+  true
+
+pkg Socket.send(packet str) bool uses net:
+ if _fd<0||packet.len==0||packet.len>65507: return false
+ while true:
+  sent=trust {_send(_fd,input(packet),packet.len,0)}
+  if sent>=0||*_errno!=_EINTR: return sent==packet.len as int
+
+pkg Socket.receive(out bytes,wait_ms uint) int uses net:
+ if _fd<0||out.len==0||wait_ms>0x7fff_ffff: return -1
+ if wait_ms!=0:
+  fd=_fd as int
+  events=1
+  received=0
+  ready=trust {poll_fds(&fd,&events,&received,1,wait_ms as int)}
+  if ready<=0: return ready
+ count=trust {_recv(_fd,borrow(out.ptr),out.len,0)}
+ if count<0&&(*_errno==_again||*_errno==_EINTR): return 0
+ count

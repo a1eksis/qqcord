@@ -1,0 +1,47 @@
+/// Discord's external_sender fixture, shared by the DAVE interop and voice loopback checks.
+import std/str
+
+extern struct DAVEExternalSenderHandle_s
+extern "daveExternalSenderCreate" _create(group uint) *DAVEExternalSenderHandle_s uses mem
+extern "daveExternalSenderDestroy" _destroy(sender *DAVEExternalSenderHandle_s) uses mem
+extern "daveExternalSenderGetMarshalledExternalSender" _credentials(sender *DAVEExternalSenderHandle_s,out **byte,n *uint) uses mem
+extern "daveExternalSenderProposeAdd" _add(sender *DAVEExternalSenderHandle_s,epoch word,key const *byte,n uint,out **byte,len *uint) uses mem
+extern "daveExternalSenderSplitCommitWelcome" _split(sender *DAVEExternalSenderHandle_s,msg const *byte,n uint,commit **byte,cn *uint,welcome **byte,wn *uint) uses mem
+extern "daveFree" _free(data *byte) uses mem
+
+new() *DAVEExternalSenderHandle_s:
+ handle=trust {_create(33)}
+ assert(handle as uint!=0)
+ handle
+
+close(_handle *DAVEExternalSenderHandle_s): trust {_destroy(_handle)}
+
+credentials(_handle *DAVEExternalSenderHandle_s) Buf uses alloc:
+ trust:
+  out=0 as *byte
+  n=0
+  _credentials(_handle,&out,&n)
+  defer: _free(out)
+  assert(n>0)
+  str.buf_from(out[..n] as str)
+
+proposal(_handle *DAVEExternalSenderHandle_s,key Buf) Buf uses alloc:
+ trust:
+  out=0 as *byte
+  n=0
+  _add(_handle,0,key.ptr,key.len,&out,&n)
+  defer: _free(out)
+  assert(n>0)
+  str.buf_from(out[..n] as str)
+
+split(_handle *DAVEExternalSenderHandle_s,msg Buf) (Buf,Buf) uses alloc:
+ trust:
+  commit=0 as *byte
+  welcome=0 as *byte
+  cn=0
+  wn=0
+  _split(_handle,msg.ptr,msg.len,&commit,&cn,&welcome,&wn)
+  defer: _free(commit)
+  defer: _free(welcome)
+  assert(cn>0&&wn>0)
+  (str.buf_from(commit[..cn] as str),str.buf_from(welcome[..wn] as str))

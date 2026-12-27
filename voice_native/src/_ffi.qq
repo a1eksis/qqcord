@@ -1,0 +1,4 @@
+/// QQ 0.8 assumes extern pointer arguments escape. These calls borrow until return.
+pkg pointer<T>(address uint) *T uses mem: address as *T
+pkg borrow<T>(p *T) *T uses mem: pointer<T>(p as uint)
+pkg input(data str) const *byte uses mem: pointer<byte>(data.ptr as uint)

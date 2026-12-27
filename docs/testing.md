@@ -1,26 +1,26 @@
 # Verification
 
-From a clean checkout with [qq 0.8.20](https://github.com/qq-core/qq/releases/tag/v0.8.20), Python 3.9+ and Git on PATH, run
+From a clean checkout with [qq 0.8.20](https://github.com/qq-core/qq/releases/tag/v0.8.20) and Git on PATH, run
 
 ```sh
-sh tools/check.sh
+qq run -t native tools/check.qq
 ```
 
-This checks formatting, leak warnings, reachability, the dependency lock, strict borrows, interpreter/native agreement, the external consumer, function coverage and [source parity](coverage.md). Tests use loopback sockets for TLS and signed HTTP and never need a Discord token. The reference checks fetch pinned public files. To run locally with existing copies, pass a directory containing the three pinned Git checkouts named `discordgo`, `discord-api-docs` and `discord-api-spec`, plus `ucd/UnicodeData.txt` and `ucd/Scripts.txt` from the [Unicode 18.0 data files](https://www.unicode.org/Public/18.0.0/ucd/).
+This checks formatting, leak warnings, reachability, the dependency lock, strict borrows, interpreter/native agreement, the external consumer, function coverage and [source parity](coverage.md). Tests use loopback sockets for TLS and signed HTTP and never need a Discord token. The reference checks fetch pinned public files. To run offline, append `-- all /path/to/refs`. Supply a directory containing the three pinned Git checkouts named `discordgo`, `discord-api-docs` and `discord-api-spec`, plus `ucd/UnicodeData.txt` and `ucd/Scripts.txt` from the [Unicode 18.0 data files](https://www.unicode.org/Public/18.0.0/ucd/).
 
 | Focus | Command |
 | --- | --- |
 | Iterate on a file | `qq t -t interp --strict-borrows src/messages.qq` |
 | Compare complete backends | `qq d src tests examples` |
-| Verify documentation in an external project | `python3 tools/consumer.py` |
-| Verify a Git revision | `python3 tools/consumer.py github.com/a1eksis/qqcord@REV` |
-| Measure native QQ function entries | `python3 tools/coverage.py` |
-| Check generated bindings | `python3 tools/routes.py --check` |
-| Check command name characters | `python3 tools/names.py --check` |
-| Check the written reference | `python3 tools/parity.py` |
-| Audit DiscordGo migration entries | `python3 tools/discordgo.py` |
+| Verify documentation in an external project | `qq run -t native tools/check.qq -- consumer` |
+| Verify a Git revision | `qq run -t native tools/check.qq -- consumer github.com/a1eksis/qqcord@REV` |
+| Measure native QQ function entries | `qq run -t native tools/check.qq -- coverage` |
+| Verify routes, enums, events, command names and DiscordGo mappings | `qq run -t native tools/check.qq -- parity` |
+| Regenerate the pinned bindings, tests and Unicode tables | `qq run -t native tools/check.qq -- generate` |
 | Benchmark local replay | [Performance](performance.md) |
 | Verify UDP and DAVE | [Voice](voice.md#check-locally) |
+
+The tools and tests are written in QQ. The runner uses Git for the pinned repositories and the QQ SDK for HTTPS downloads, hashing, generation, installation and the test suite. For repeated lookups, build it once with `qq build -t native -o build/check tools/check.qq` after creating `build/`. Run `build/check help` for the command list. The [coverage probe](../tools/coverage.qq) inserts a short marker at each function entry in a temporary project and captures the markers during native tests.
 
 `qq test` with no arguments checks the package source. Pass `tests` and `examples` explicitly to include generated contracts and example fixtures. The live programs only run when you invoke their entry points.
 

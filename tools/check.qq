@@ -1,0 +1,82 @@
+/// Run from the repository root with qq run -t native tools/check.qq
+import common: run,require
+import consumer
+import coverage
+import discordgo
+import names
+import parity
+import refs
+import spec
+import voice
+import std/fs
+import std/glob
+import std/os
+import std/str
+
+const _USAGE="qq run -t native tools/check.qq -- [all|parity|generate [refs] | list [spec] | show NAME [spec] | consumer [source] | coverage [lib fixture] | voice lib fixture]"
+const _DOCS="aa4d24cb5b7cd7e27241069425f92f93ecbb70edf984dc882550950d94c7a82c"
+
+_files(args const []str,pattern str)!io|failed uses io alloc:
+ files=glob.walk(".",pattern,3)?
+ files.len!=0 else failed
+ cmd Vec<str>=[]
+ cmd.extend_slice(args)
+ for i..files.len: cmd.push(files[i].as_str())
+ run(cmd)?
+
+_local()!io|failed uses io alloc:
+ run(["qq","--version"])?
+ for cmd in ["sync","pkg-verify"]:
+  for dir in [".","voice_native"]:
+   args Vec<str>=["env","-C",dir,"qq",cmd]
+   if cmd=="sync": args.push("--locked")
+   run(args)?
+ _files(["qq","fmt","--check"],"{src,tests,examples,bench,tools,voice_native/src,voice_native/tests}/*.qq")?
+ _files(["qq","check","--warn-leaks"],"{src,tests,examples,bench,tools}/*.qq")?
+ _files(["qq","lint"],"{src/*.qq,tests/*_test.qq,tools/*.qq}")?
+ apps=glob.walk(".","{examples/*.qq,bench/*.qq,tests/live*.qq}",2)?
+ for file in apps.iter_ref(): run(["qq","lint",file.as_str()])?
+ _files(["qq","audit","--summary","--no-std"],"src/*.qq")?
+ run(["qq","test","-t","interp","--strict-borrows","--fail-only","src","tests","examples","tools"])?
+ run(["qq","d","src","tests","examples","tools"])?
+
+_parity(root str,write bool)!io|open|read|exec|limit|failed uses net alloc io:
+ file=if root=="": str.buf_new() else: f"{root}/discord-api-spec/specs/openapi.json"
+ raw=refs.openapi(file)
+ pages=refs.files(root,"discord/discord-api-docs",parity.COMMIT,_DOCS)?
+ spec.run(raw,if write: "write" else: "check","")
+ parity.run(raw,&pages,write)
+ names.run(root,write)
+ discordgo.run(root)?
+
+main()!io|open|read|write|exec|limit|failed|signature|badint uses net alloc io:
+ action=os.arg_at(1)??"all"
+ a=os.arg_at(2)??""
+ b=os.arg_at(3)??""
+ max=if action in "coverage","show","voice": 4 else: 3
+ require(os.argc()<=max,_USAGE)
+ match action:
+  "all"|"parity"|"generate":
+   if action=="all":
+    _local()?
+    root=os.cwd()?
+    consumer.verify(root)?
+    coverage.run("","")?
+   _parity(a,action=="generate")?
+  "list"|"show":
+   if action=="show": require(a!="",_USAGE)
+   raw=refs.openapi(if action=="list": a else: b)
+   spec.run(raw,action,a)
+  "consumer":
+   if a!=""&&!fs.is_dir(a): return consumer.verify(a)?
+   root=fs.real_path(if a=="": "." else: a)?
+   consumer.verify(root)?
+  "coverage"|"voice":
+   if action=="coverage"&&os.argc()==2: return coverage.run("","")?
+   require(a!=""&&b!="",_USAGE)
+   lib=fs.real_path(a)?
+   fixture=fs.real_path(b)?
+   if action=="voice": voice.check(lib,fixture)?
+   else: coverage.run(lib,fixture)?
+  "help"|"--help": puts(_USAGE)
+  _: require(false,_USAGE)

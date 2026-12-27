@@ -1,102 +1,219 @@
 /// Optional POSIX UDP and Discord libdave driver for qqcord/voice.
 
+import std/box
 import std/map
 import std/str
+import _ffi: borrow,input,pointer
+import _udp
 
-pkg extern struct qqcord_media
+pkg extern struct DAVESessionHandle_s
+pkg extern struct DAVEKeyRatchetHandle_s
+pkg extern struct DAVEEncryptorHandle_s
 pkg extern struct DAVEDecryptorHandle_s
+pkg extern struct DAVEWelcomeResultHandle_s
+pkg extern struct DAVECommitResultHandle_s
 
-extern "qqcord_voice_create" _create(out **qqcord_media) bool uses mem alloc
-extern "qqcord_voice_close" _close(handle uint) uses mem io alloc
-extern "qqcord_udp_connect" _connect(handle uint,ip,len,port uint) bool uses mem net
-extern "qqcord_udp_send" _send(handle uint,addr,len uint) bool uses mem net
-extern "qqcord_udp_receive" _receive(handle uint,addr,len,wait_ms uint) int uses mem net
-extern "qqcord_recognize" _recognize(handle uint,user uint,connected bool,out **DAVEDecryptorHandle_s) bool uses mem alloc
-extern "qqcord_drop_peer" _drop(peer uint) uses mem alloc
-extern "qqcord_receive_key" _receive_key(handle,user,peer uint) bool uses mem alloc
-extern "qqcord_key_package" _keys(handle uint,user,channel,ssrc uint,addr *uint) int uses mem io alloc
-extern "qqcord_external" _external(handle uint,data,n uint) bool uses mem alloc
-extern "qqcord_proposals" _proposals(handle uint,data,n uint,addr *uint) int uses mem io alloc
-extern "qqcord_prepare" _prepare(handle uint,tid uint,welcome bool,data,n uint) int uses mem io alloc
-extern "qqcord_activate" _activate(handle uint,tid uint) bool uses mem alloc
-extern "qqcord_encrypt" _encrypt(handle uint,data,n,out,cap uint) uint uses mem alloc
-extern "qqcord_decrypt" _decrypt(handle,peer,data,n,out,cap uint) uint uses mem alloc
-extern "qqcord_release" _release(addr uint) uses mem alloc
+extern "daveSetLogSinkCallback" _log(cb fn(word,const *byte,i32,const *byte)) uses mem
+extern "daveMaxSupportedProtocolVersion" _version() half uses mem
+extern "daveFree" _free(data *byte) uses mem alloc
+extern "daveSessionCreate" _create(ctx *byte,auth const *byte,cb fn(const *byte,const *byte,*bool),failed *bool) *DAVESessionHandle_s uses mem alloc
+extern "daveSessionDestroy" _destroy(session *DAVESessionHandle_s) uses mem alloc
+extern "daveSessionAddRecognizedUser" _add(session *DAVESessionHandle_s,user const *byte) uses mem alloc
+extern "daveSessionRemoveRecognizedUser" _remove(session *DAVESessionHandle_s,user const *byte) uses mem alloc
+extern "daveSessionInit" _init(session *DAVESessionHandle_s,version half,channel uint,user const *byte) uses mem alloc
+extern "daveSessionGetMarshalledKeyPackage" _keys(session *DAVESessionHandle_s,out **byte,n *uint) uses mem alloc
+extern "daveSessionSetExternalSender" _external(session *DAVESessionHandle_s,data const *byte,n uint) uses mem alloc
+extern "daveSessionProcessProposals" _proposals(session *DAVESessionHandle_s,data const *byte,n uint,out **byte,len *uint) uses mem alloc
+extern "daveSessionProcessWelcome" _welcome(session *DAVESessionHandle_s,data const *byte,n uint) *DAVEWelcomeResultHandle_s uses mem alloc
+extern "daveWelcomeResultDestroy" _end_welcome(result *DAVEWelcomeResultHandle_s) uses mem alloc
+extern "daveSessionProcessCommit" _commit(session *DAVESessionHandle_s,data const *byte,n uint) *DAVECommitResultHandle_s uses mem alloc
+extern "daveCommitResultIsFailed" _invalid(result *DAVECommitResultHandle_s) bool uses mem
+extern "daveCommitResultIsIgnored" _ignored(result *DAVECommitResultHandle_s) bool uses mem
+extern "daveCommitResultDestroy" _end_commit(result *DAVECommitResultHandle_s) uses mem alloc
+extern "daveSessionGetKeyRatchet" _key(session *DAVESessionHandle_s,user const *byte) *DAVEKeyRatchetHandle_s uses mem alloc
+extern "daveKeyRatchetDestroy" _drop_key(key *DAVEKeyRatchetHandle_s) uses mem alloc
+
+extern "daveEncryptorCreate" _new_sender() *DAVEEncryptorHandle_s uses mem alloc
+extern "daveEncryptorDestroy" _drop_sender(sender *DAVEEncryptorHandle_s) uses mem alloc
+extern "daveEncryptorSetPassthroughMode" _passthrough(sender *DAVEEncryptorHandle_s,enabled bool) uses mem
+extern "daveEncryptorAssignSsrcToCodec" _codec(sender *DAVEEncryptorHandle_s,ssrc,codec word) uses mem alloc
+extern "daveEncryptorSetKeyRatchet" _set_key(sender *DAVEEncryptorHandle_s,key *DAVEKeyRatchetHandle_s) uses mem alloc
+extern "daveEncryptorHasKeyRatchet" _has_key(sender *DAVEEncryptorHandle_s) bool uses mem
+extern "daveEncryptorGetMaxCiphertextByteSize" _max_size(sender *DAVEEncryptorHandle_s,media word,n uint) uint uses mem
+extern "daveEncryptorEncrypt" _encrypt(sender *DAVEEncryptorHandle_s,media,ssrc word,data const *byte,n uint,out *byte,cap uint,written *uint) word uses mem alloc
+extern "daveDecryptorCreate" _new_receiver() *DAVEDecryptorHandle_s uses mem alloc
+extern "daveDecryptorDestroy" _drop_receiver(peer *DAVEDecryptorHandle_s) uses mem alloc
+extern "daveDecryptorTransitionToKeyRatchet" _receive_key(peer *DAVEDecryptorHandle_s,key *DAVEKeyRatchetHandle_s) uses mem alloc
+extern "daveDecryptorDecrypt" _decrypt(peer *DAVEDecryptorHandle_s,media word,data const *byte,n uint,out *byte,cap uint,written *uint) word uses mem alloc
+
+const _AUDIO word=0
+const _OPUS word=1
+
+// The default libdave sink prints MLS traffic, including in release builds.
+_quiet(severity word,file const *byte,line i32,message const *byte): return
+_failure(source,reason const *byte,failed *bool): *failed=true
 
 struct _Peer: handle *DAVEDecryptorHandle_s
-_Peer.close() uses alloc:
- trust: _drop(handle as uint)
+_Peer.close() uses alloc: trust {_drop_receiver(borrow(handle))}
 
 /// Owns the UDP socket, MLS group and media ratchets. Keep on the calling thread.
-struct Media: _handle *qqcord_media,_peers map.Map<uint,_Peer>
+struct Media:
+ _socket _udp.Socket
+ _session *DAVESessionHandle_s
+ _sender *DAVEEncryptorHandle_s
+ _pending *DAVEKeyRatchetHandle_s
+ _failed box.Box<bool>
+ _peers map.Map<uint,_Peer>
+ _user,_transition uint
+ _ssrc word
+ _active bool
 
 /// Create one driver per call. Pass &driver to voice.connect.
 media() Media!dave uses alloc:
  trust:
-  handle=0 as *qqcord_media
-  _create(&handle) else dave
-  Media{handle,map.new<uint,_Peer>()}
+  _log(_quiet)
+  _version()>=1 else dave
+  // The callback needs a stable address when Media moves.
+  failed=box.new(false)
+  session=_create(0 as *byte,0 as const *byte,_failure,failed.as_mut())
+  session as uint!=0 else dave
+  sender=_new_sender()
+  if sender as uint==0:
+   _destroy(session)
+   fail dave
+  _passthrough(sender,false)
+  Media{_socket=_udp.socket() _session=session _sender=sender _pending=0 as *DAVEKeyRatchetHandle_s _failed=failed _peers=map.new<uint,_Peer>()}
+
+Media._clear_pending() uses alloc:
+ trust:
+  if _pending as uint!=0: _drop_key(borrow(_pending))
+  _pending=0 as *DAVEKeyRatchetHandle_s
 
 Media.close() uses io alloc:
+ _socket.close()
  _peers.close()
- trust: _close(_handle as uint)
+ _clear_pending()
+ trust:
+  _drop_sender(borrow(_sender))
+  _destroy(borrow(_session))
+ _failed.close()
 
-Media.udp_connect(host str,port uint) bool uses net:
- trust: _connect(_handle as uint,host.ptr as uint,host.len,port)
+Media.udp_connect(host str,port uint) bool uses net: _socket.connect(host,port)
+Media.udp_send(packet str) bool uses net: _socket.send(packet)
+Media.udp_receive(out bytes,wait_ms uint) int uses net: _socket.receive(out,wait_ms)
 
-Media.udp_send(packet str) bool uses net:
- trust: _send(_handle as uint,packet.ptr as uint,packet.len)
-
-Media.udp_receive(out bytes,wait_ms uint) int uses net:
- trust: _receive(_handle as uint,out.ptr as uint,out.len,wait_ms)
+// fmt_u64 writes to the tail, leaving the last byte of a fresh buffer as NUL.
+_user_id(user uint,buf *[21]byte) const *byte uses mem: str.fmt_u64(user,(*buf)[..20]).ptr
 
 Media.recognize(user uint,connected bool) bool uses alloc:
  if user==0: return false
  if _peers.has(user)==connected: return true
+ buf byte[21]
  trust:
-  peer=0 as *DAVEDecryptorHandle_s
-  if !_recognize(_handle as uint,user,connected,&peer): return false
-  if connected: _peers.set(user,_Peer{peer})
-  else: _=_peers.remove(user)
+  id=_user_id(user,&buf)
+  if connected:
+   peer=_new_receiver()
+   if peer as uint==0: return false
+   _add(borrow(_session),id)
+   _peers.set(user,_Peer{peer})
+  else:
+   _remove(borrow(_session),id)
+   _=_peers.remove(user)
  true
 
-_result(addr uint,n int) ?Buf uses alloc:
- defer: trust {_release(addr)}
- if n<0: return none
+_result(data *byte,n uint,failed bool) ?Buf uses alloc:
+ defer: trust {_free(data)}
+ if failed||n>0x7fff_ffff_ffff_ffff: return none
  if n==0: return str.buf_new()
- if addr==0: return none
- trust: str.buf_from((addr as const *byte)[..n as uint] as str)
+ if data as uint==0: return none
+ trust: str.buf_from(data[..n] as str)
 
 Media.key_package(user,channel,ssrc uint) ?Buf uses alloc io:
- addr=0
- n=trust {_keys(_handle as uint,user,channel,ssrc,&addr)}
- _result(addr,n)
+ if user==0||channel==0||ssrc==0||ssrc>0xffff_ffff: return none
+ _clear_pending()
+ _active=false
+ _failed.set(false)
+ _user=user
+ _ssrc=ssrc as word
+ buf byte[21]
+ trust:
+  _init(borrow(_session),1,channel,_user_id(user,&buf))
+  _codec(borrow(_sender),_ssrc,_OPUS)
+  out=0 as *byte
+  n=0
+  _keys(borrow(_session),&out,&n)
+  _result(out,n,_failed.get()||n==0)
 
 Media.external_sender(data str) bool uses alloc:
- trust: _external(_handle as uint,data.ptr as uint,data.len)
+ if data.len==0: return false
+ _failed.set(false)
+ trust: _external(borrow(_session),input(data),data.len)
+ !_failed.get()
 
 Media.proposals(data str) ?Buf uses alloc io:
- addr=0
- n=trust {_proposals(_handle as uint,data.ptr as uint,data.len,&addr)}
- _result(addr,n)
+ if data.len==0: return none
+ _failed.set(false)
+ trust:
+  out=0 as *byte
+  n=0
+  _proposals(borrow(_session),input(data),data.len,&out,&n)
+  _result(out,n,_failed.get())
+
+_ratchet(session *DAVESessionHandle_s,user uint) *DAVEKeyRatchetHandle_s uses alloc:
+ buf byte[21]
+ trust: _key(session,_user_id(user,&buf))
 
 /// Return 1 when prepared, 0 for an ignored commit, or -1 to request a fresh epoch.
 Media.prepare(transition uint,welcome bool,data str) int uses alloc io:
- result=trust {_prepare(_handle as uint,transition,welcome,data.ptr as uint,data.len)}
- if result>0:
+ if data.len==0||_user==0||transition>65535||_pending as uint!=0: return -1
+ trust:
+  if welcome:
+   result=_welcome(borrow(_session),input(data),data.len)
+   if result as uint==0: return -1
+   _end_welcome(result)
+  else:
+   result=_commit(borrow(_session),input(data),data.len)
+   if result as uint==0: return -1
+   defer: _end_commit(result)
+   if _ignored(result): return 0
+   if _invalid(result): return -1
+  session=borrow(_session)
+  _pending=_ratchet(session,_user)
+  if _pending as uint==0: return -1
+  // Receivers are ready before acknowledgement. The sender waits for Execute.
   for user,peer in _peers.iter_ref():
-   if !trust {_receive_key(_handle as uint,user,peer.handle as uint)}: return -1
- result
+   key=_ratchet(session,user)
+   if key as uint==0:
+    _clear_pending()
+    return -1
+   _receive_key(pointer(peer.handle as uint),key)
+   _drop_key(key)
+  _transition=transition
+  1
 
 Media.activate(transition uint) bool uses alloc:
- trust: _activate(_handle as uint,transition)
+ if _pending as uint==0||_transition!=transition: return false
+ trust:
+  _set_key(borrow(_sender),borrow(_pending))
+  _clear_pending()
+  _active=_has_key(borrow(_sender))
+ _active
 
 Media.encrypt(opus str,out bytes) uint uses alloc:
- trust: _encrypt(_handle as uint,opus.ptr as uint,opus.len,out.ptr as uint,out.len)
+ if !_active||opus.len==0||opus.len>1275: return 0
+ trust:
+  if _max_size(borrow(_sender),_AUDIO,opus.len)>out.len: return 0
+  n=0
+  rc=_encrypt(borrow(_sender),_AUDIO,_ssrc,input(opus),opus.len,borrow(out.ptr),out.len,&n)
+  if rc==0&&opus.len<n<=out.len: n else: 0
 
 Media.decrypt(user uint,packet str,out bytes) uint uses alloc:
+ if !_active||packet.len==0||packet.len>2048||packet.len>out.len: return 0
  peer=_peers.get_ref(user) else return 0
- trust: _decrypt(_handle as uint,peer.handle as uint,packet.ptr as uint,packet.len,out.ptr as uint,out.len)
+ trust:
+  n=0
+  rc=_decrypt(borrow(peer.handle),_AUDIO,input(packet),packet.len,borrow(out.ptr),out.len,&n)
+  if rc==0&&n<=packet.len&&n<=1275: n else: 0
 
 test "DAVE v1 creates fresh one-use key packages and withholds media before key agreement":
  m=media()?
@@ -122,3 +239,22 @@ test "invalid input fails without connecting or returning a frame":
  assert(!m.external_sender(""))
  assert(m.proposals("")==none)
  assert(m.prepare(0,false,"")<0)
+
+test "the MLS failure callback stays with its session across moves":
+ a=media()?
+ b=media()?
+ moved=a
+ assert(!moved.external_sender("\x00"))
+ assert(moved._failed.get()&&!b._failed.get())
+ key=moved.key_package(100,33,1)?
+ assert(key.len>0&&!moved._failed.get())
+
+test "connected loopback UDP respects input limits and read deadlines":
+ m=media()?
+ assert(!m.udp_connect("127.0.0.1",0))
+ assert(m.udp_connect("127.0.0.1",1))
+ assert(!m.udp_connect("127.0.0.1",2))
+ assert(!m.udp_send(""))
+ out byte[4]
+ assert(m.udp_receive(out[..],0)==0&&m.udp_receive(out[..],1)==0)
+ assert(m.udp_receive(out[..0],0)<0&&m.udp_receive(out[..],0x8000_0000)<0)
