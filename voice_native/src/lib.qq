@@ -122,7 +122,6 @@ Media.udp_receive(out bytes,wait_ms uint) int uses net io:
  else:
   until=net.deadline_after(wait_ms as int) !_: return -1
   packet=_socket.receive(out,until) !deadline: return 0 !net: return -1
- if packet.truncated: return 0
  packet.n as int
 
 // fmt_u64 writes to the tail, leaving the last byte of a fresh buffer as NUL.
@@ -285,6 +284,6 @@ test "connected loopback UDP respects input limits and read deadlines":
  assert(m.udp_send("ping"))
  req=peer.receive_from(out[..],net.deadline_after(1000)?)?
  assert(!req.truncated&&req.n==4&&out[..] as str=="ping")
- assert(peer.try_send_to("extra",req.peer)?==5&&m.udp_receive(out[..],1000)==0)
+ assert(peer.try_send_to("extra",req.peer)?==5&&m.udp_receive(out[..],1000)==4&&out[..] as str=="extr")
  assert(peer.try_send_to("pong",req.peer)?==4&&m.udp_receive(out[..],1000)==4)
  assert(out[..] as str=="pong")
