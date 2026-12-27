@@ -8,7 +8,7 @@ qq run -t native tools/check.qq
 
 This checks formatting, leak warnings, reachability, package integrity, strict borrows, interpreter/native agreement, the external consumer, function coverage and [source parity](coverage.md). Tests use loopback sockets for TLS and signed HTTP and never need a Discord token. The reference checks fetch pinned public files. To run offline, append `-- all /path/to/refs`. Supply a directory containing the three pinned Git checkouts named `discordgo`, `discord-api-docs` and `discord-api-spec`, plus `ucd/UnicodeData.txt` and `ucd/Scripts.txt` from the [Unicode 18.0 data files](https://www.unicode.org/Public/18.0.0/ucd/).
 
-The core package and optional driver have no QQ dependencies. With QQ 0.8.21, `qq sync --locked` works without an empty `qq.lock` in either directory. An application that adds qqcord gets a lockfile with the resolved dependency. Keep it with the application and use `qq sync --locked` and `qq pkg-verify` to check a clean install.
+The core and driver have no QQ dependencies, so neither needs an empty `qq.lock`. In an application, commit `qq.toml` and `qq.lock` together. On a fresh machine without a cache or vendored packages, run `qq sync` and check that the lockfile is unchanged. Then run `qq sync --locked` and `qq pkg-verify` offline. Starting with `--locked` on an empty cache gives `cache_missing`.
 
 | Focus | Command |
 | --- | --- |
