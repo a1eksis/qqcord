@@ -77,7 +77,9 @@ Cache.presence(guild_id,user_id str) ?str:
 /// Forget a cached presence without removing its member or voice state.
 Cache.remove_presence(guild_id,user_id str) bool uses alloc:
  g=_guilds.get_mut(guild_id) else return false
- g.presences.remove(user_id)
+ removed=g.presences.remove(user_id)
+ if removed&&g.empty(): _=_guilds.remove(guild_id)
+ removed
 
 Cache.role(guild_id,role_id str) ?str: data.find(guild(guild_id)?,"roles",role_id)
 Cache.emoji(guild_id,emoji_id str) ?str: data.find(guild(guild_id)?,"emojis",emoji_id)
@@ -217,6 +219,9 @@ _parent(doc,gid str,channels const *OwnedStrMap<_Channel>) uint!badevent:
 _Guild.track(id str,ch const *_Channel) uses alloc:
  if ch.members.is_empty(): _=populated.remove(id)
  else: _=populated.add(id)
+
+// Events may arrive before the first guild snapshot.
+_Guild.empty() bool: raw.len==0&&channels.is_empty()&&members.is_empty()&&presences.is_empty()&&voices.is_empty()
 
 _Guild.unindex(id str):
  _=channels.remove(id)
@@ -447,6 +452,7 @@ Cache._sync(doc str)!badevent uses alloc:
   next.has(id)&&(me_id.len==0||who==me_id.as_str()) else badevent
   joined.set(id,member)
  it.ok() else badevent
+ if !all&&parents.is_empty(): return
  _install_sync(&_guilds,&_channels,gid,me_id,&parents,all,&next,&joined,rows.as_slice())?
 
 _purge(g *_Guild,channels *OwnedStrMap<_Channel>,remove Fn(str,uint) bool) uses alloc:
@@ -458,6 +464,7 @@ _purge(g *_Guild,channels *OwnedStrMap<_Channel>,remove Fn(str,uint) bool) uses 
   _=channels.remove(id)
 
 _install_sync(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,gid,me str,parents const *collections.U64Set,all bool,next const *OwnedStrMap<_Parent>,joined const *OwnedStrMap<str>,rows const [](str,str))!badevent uses alloc:
+ if rows.len==0&&!guilds.has(gid): return
  g=guilds.get_or_put(gid,.{})
  _purge(g,channels,|id,p|p!=0&&(all||parents.has(p))&&!next.has(id))
  for row in rows:
@@ -467,13 +474,17 @@ _install_sync(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,gid,me
   ch.install(gid,entry,me,joined.get(id)??"",parent.id)?
   g.track(id,ch)
   g.channels.set(id,parent)
+ if g.empty(): _=guilds.remove(gid)
+
+_owner(channels const *OwnedStrMap<_Channel>,id,owner str) str:
+ if owner!="": return owner
+ if ch=channels.get_ref(id): ch.guild.as_str() else: ""
 
 _remove(channels *OwnedStrMap<_Channel>,guilds *OwnedStrMap<_Guild>,id str,parent uint,owner str=""):
- gid=if ch=channels.get_ref(id): ch.guild.as_str() else: owner
- if g=guilds.get_mut(gid):
+ if g=guilds.get_mut(_owner(channels,id,owner)):
   g.unindex(id)
   if parent!=0: _purge(g,channels,|key,p|p==parent)
-  elif g.raw.len==0&&g.channels.is_empty(): _=guilds.remove(gid)
+  if g.empty(): _=guilds.remove(_owner(channels,id,owner))
  _=channels.remove(id)
 
 _update_channel(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,doc,me str)!badevent uses alloc:
@@ -587,16 +598,19 @@ Cache.apply(name,doc str)!badevent uses alloc:
    g=_guilds.get_mut(gid) else return
    id=wire.field(user) else badevent
    g.member_event(name,doc,user,id)?
-   if name=="GUILD_MEMBER_REMOVE"&&!g.populated.is_empty():
-    me_id=str.buf_from(wire.field(_me)??"")
-    _forget_user(&_guilds,&_channels,gid,id,me_id)?
+   if name=="GUILD_MEMBER_REMOVE":
+    if g.empty(): _=_guilds.remove(gid)
+    elif !g.populated.is_empty():
+     me_id=str.buf_from(wire.field(_me)??"")
+     _forget_user(&_guilds,&_channels,gid,id,me_id)?
   "VOICE_STATE_UPDATE":
    v=fields.read<_VoiceUpdate>(doc) else badevent
    if v.guild_id in "","null": return
    gid=wire.id(v.guild_id) else badevent
    g=_guilds.get_mut(gid) else return
    id=wire.id(v.user_id) else badevent
-   if v.channel_id=="null": _=g.voices.remove(id)
+   if v.channel_id=="null":
+    if g.voices.remove(id)&&g.empty(): _=_guilds.remove(gid)
    else:
     wire.id(v.channel_id)!=none else badevent
     _=data.set(&g.voices,id,doc)?
@@ -834,6 +848,26 @@ test "message edits and arbitrary deletes never reorder the bounded window":
  assert(c.message("1","1")==none&&c.message("1","5")==none&&c.message("1","3")!=none)
  c.apply("MESSAGE_DELETE","{\"channel_id\":\"1\",\"id\":\"3\"}")?
  assert(c._channels.is_empty())
+
+test "partial guilds retain unrelated records and release their last index":
+ c=cache(1)
+ msg="{\"guild_id\":\"8\",\"channel_id\":\"10\",\"id\":\"7\"}"
+ c.apply("MESSAGE_CREATE",msg)?
+ c.apply("GUILD_MEMBER_ADD","{\"guild_id\":\"8\",\"user\":{\"id\":\"3\"}}")?
+ c.apply("MESSAGE_DELETE",msg)?
+ assert(c.member("8","3")!=none&&c._channels.is_empty())
+ c.apply("GUILD_MEMBER_REMOVE","{\"guild_id\":\"8\",\"user\":{\"id\":\"3\"}}")?
+ assert(c._guilds.is_empty())
+ c.apply("MESSAGE_CREATE",msg)?
+ c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"8\",\"user_id\":\"4\",\"channel_id\":\"2\"}")?
+ c.apply("CHANNEL_DELETE","{\"id\":\"10\",\"guild_id\":\"8\"}")?
+ assert(c.voice_state("8","4")!=none)
+ c.apply("VOICE_STATE_UPDATE","{\"guild_id\":\"8\",\"user_id\":\"4\",\"channel_id\":null}")?
+ assert(c._guilds.is_empty())
+ c.apply("MESSAGE_CREATE",msg)?
+ c.apply("CHANNEL_DELETE","{\"id\":\"10\",\"guild_id\":\"8\"}")?
+ c.apply("THREAD_LIST_SYNC","{\"guild_id\":\"9\",\"channel_ids\":[],\"threads\":[]}")?
+ assert(c._guilds.is_empty())
 
 test "message indexes keep full-width IDs through growth, wrap and churn":
  c=cache(32)

@@ -5,8 +5,13 @@ import std/serde
 import std/str
 import std/url
 
-// Both "kind" and "type" occur in Discord objects. Only escape QQ keywords.
-_key(name str) str: if name in "type_","uses_": str.strip_suffix(name,"_") else: name
+// QQ reserves type and uses. A leading underscore would make _errors private.
+_key(name str) str:
+ match name:
+  "type_": "type"
+  "uses_": "uses"
+  "errors_": "_errors"
+  _: name
 
 _write<T>(out *Buf,value T)!badjson uses alloc:
  if T.kind=="opt":
@@ -87,7 +92,7 @@ query<T>(params T) Buf uses alloc:
 
 // An explicit JSON null sets the outer layer of a nested optional.
 _present<T>(raw str,slot const *?T) ?T!serde.SerdeErr uses alloc:
- if raw=="null":
+ if str.trim(raw)=="null":
   if T.kind=="opt":
    inner T=none
    return inner
@@ -139,11 +144,16 @@ project<T>(raw str) T!serde.SerdeErr uses alloc:
   out
  else: serde.from_json<T>(raw)?
 
+struct _Problem: message str
+struct _InnerErrors: errors_ _Problem[1]
 struct _Account: id str,username Buf,avatar ?Buf
 struct _Change: type_ uint,user _Account,nick ? ?Buf,mute ?bool
 struct _Page: data _Change[1],after ? ?_Account
 
 test "optional fields preserve absent and explicit null while keeping required fields strict":
+ assert(project<?str>(" \tnull\r\n")?==none)
+ issue="{\"_errors\":[{\"message\":\"missing\"}]}"
+ assert(body(project<_InnerErrors>(issue)?)?==issue)
  raw="{\"type\":1,\"user\":{\"id\":\"18446744073709551615\",\"username\":\"A\\u2602\"},\"nick\":null}"
  x=project<_Change>(raw)?
  assert(x.type_==1&&x.user.id=="18446744073709551615"&&x.user.username=="A☂")

@@ -52,18 +52,20 @@ The runner builds a disposable application against both packages. Its temporary 
 
 ## Use with the package manager
 
-For an application next to this checkout, add the following to `qq.toml`. If you already installed `qqcord` from Git, keep its pinned dependency and add only the local driver and its grants.
+After [installing qqcord](../README.md#getting-started), run `qq vendor` in your application. This gives you a local copy of the matching driver. Keep your existing `qqcord` entry in `[deps]` and add `voice_native` to the same section. Grant only the driver permission to call native code.
 
 ```toml
 [deps]
-qqcord = { path = "../qqcord" }
-voice_native = { path = "../qqcord/voice_native" }
+# Keep qqcord here.
+voice_native = { path = "vendor/qqcord/voice_native" }
 
 [allow-unsafe]
 voice_native = ["extern", "trust", "mem"]
 ```
 
-Import `qqcord/voice` and `voice_native/lib as native`. Run `qq sync` and `qq pkg-verify`, review the lockfile and build with `qq build -t native -L "$lib" -o bot`. Deploy libdave alongside the bot or install it in the runtime's library search path. The test sender is only used for verification.
+Run `qq sync`, `qq vendor` and `qq pkg-verify`. Review both entries in `qq.lock`. If you use a sibling checkout instead, set the driver path to `../qqcord/voice_native`.
+
+Import `qqcord/voice` and `voice_native/lib as native`. To use [the probe](../examples/voice.qq) in your app, replace `import src/` with `import qqcord/` and `import voice_native/src/lib` with `import voice_native/lib`. Build with `qq build -t native -L "$lib" -o bot`. Deploy libdave alongside the bot or install it in the runtime's library search path.
 
 ## Join, send and receive
 

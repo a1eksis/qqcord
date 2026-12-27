@@ -18,7 +18,8 @@ struct _State:
 _ms(raw str) uint:
  p=json.parser(raw)
  seconds=p.parse_f64() else return 0
- if !(0.0<seconds<=10000000000.0)||!json.validate(raw): return 0
+ p.skip_ws()
+ if p.peek()!=none||!(0.0<seconds<=10000000000.0): return 0
  math.ceil(seconds*1000.0) as uint
 
 /// Shared-scope 429s can have a longer retry_after than Reset-After.
@@ -36,13 +37,15 @@ _reset_ms(resp const *http.Resp) uint uses io:
  now=time.unix_ms() !_: return 0
  if absolute>now: absolute-now else: 0
 
-_State._key(r Route) Buf uses alloc:
+_State._key(r Route,observed ?str=none,now uint=0) Buf uses alloc:
  if r.bucket!="": return f"custom/{r.bucket}"
  name=f"{r.method} {r.pattern}"
- major=r.major()
- if bucket=_names.get_ref(name): return f"{bucket.as_str()}:{major}"
- name.push(":")
- name.push(major)
+ if bucket=observed: _learn(name,bucket,now)
+ if bucket=_names.get_ref(name):
+  name.clear()
+  name.push(bucket.as_str())
+ name.push_byte(':')
+ name.push(r.major())
  name
 
 /// Reserve one known slot or return the wait before a fresh attempt.
@@ -56,13 +59,31 @@ _State.acquire(r Route,now uint,reserve bool=true) uint uses alloc:
     elif reserve&&until<=now: bucket.remaining--
  if until>now: until-now else: 0
 
+_State._record(key str,now,reset,remaining uint) uses alloc:
+ slot=_until.get_or_put(key,.{})
+ // Responses can arrive out of order. Never restore spent slots mid-window.
+ if slot.ms>now:
+  remaining min=slot.remaining
+  reset max=slot.ms
+ slot.ms=reset
+ slot.remaining=remaining
+
+// Only a change of identity needs to carry active windows across major resources.
+_State._learn(name,bucket str,now uint) uses alloc:
+ if old=_names.get_ref(name):
+  if bucket==""||old.as_str()==bucket: return
+  prefix=f"{old.as_str()}:"
+  n=_until.len()
+  for i..n:
+   key=_until.key_at(i)
+   if !str.starts_with(key,prefix): continue
+   slot=_until.val_at(i)
+   if slot.ms>now:
+    next=f"{bucket}:{key[prefix.len..]}"
+    _record(next,now,slot.ms,slot.remaining)
+ _names.set(name,str.buf_from(if bucket=="": name else: bucket))
+
 _State.observe(r Route,resp const *http.Resp,now uint) uint uses alloc io:
- if bucket=resp.header("X-RateLimit-Bucket"):
-  name=f"{r.method} {r.pattern}"
-  if bucket.len>0:
-   changed=true
-   if old=_names.get_ref(name): changed=old.as_str()!=bucket
-   if changed: _names.set(name,str.buf_from(bucket))
  if _until.len()>=256&&now>=_sweep:
   _until.retain(|_key,value|value.ms>now)
   _sweep=now+1000
@@ -71,21 +92,17 @@ _State.observe(r Route,resp const *http.Resp,now uint) uint uses alloc io:
  if global:
   if r.auth==Auth.anonymous: _anonymous max=now+retry
   else: _global max=now+retry
- remaining=str.parse_u64_strict(resp.header("X-RateLimit-Remaining")??"") !_: 0
- delay=if resp.header("X-RateLimit-Remaining")!=none: _reset_ms(resp) else: 0
+ quota=resp.header("X-RateLimit-Remaining")
+ remaining=str.parse_u64_strict(quota??"") !_: 0
+ delay=if quota!=none: _reset_ms(resp) else: 0
  if !global&&retry>0:
   if remaining>0: delay=retry
   else: delay max=retry
   remaining=0
- if delay>0:
-  key=_key(r)
-  slot=_until.get_or_put(key,.{})
-  // Responses can arrive out of order across workers. Never restore spent slots mid-window.
-  if slot.ms>now:
-   remaining min=slot.remaining
-   delay max=slot.ms-now
-  slot.ms=now+delay
-  slot.remaining=remaining
+ bucket=resp.header("X-RateLimit-Bucket")??""
+ if delay>0||bucket!="":
+  key=_key(r,bucket,now)
+  if delay>0: _record(key,now,now+delay,remaining)
  retry
 
 /// Clone this handle across workers. The short lock is never held across I/O or sleep.
@@ -128,6 +145,21 @@ test "learn shared buckets but keep different channel IDs independent":
  assert(limits.acquire(routes.get_message("12","1"),110)==0)
  assert(limits.acquire(b,1335)==0)
 
+test "learning a bucket retains active waits on every major resource":
+ limits=_State{}
+ a=routes.create_message("111")
+ b=routes.create_message("222")
+ busy=_response(429,"Retry-After: 2")?
+ learned=_response(200,"X-RateLimit-Bucket: shared")?
+ _=limits.observe(a,&busy,100)
+ assert(limits.acquire(a,110)==1990)
+ _=limits.observe(b,&learned,120)
+ assert(limits.acquire(b,130)==0&&limits.acquire(a,130)==1970)
+ same=routes.update_message("111","9")
+ _=limits.observe(same,&learned,140)
+ assert(limits.acquire(same,150)==1950)
+ assert(limits.acquire(a,2100)==0)
+
 test "429 bodies, header precision, global and unsigned scope":
  limits=_State{}
  notice=_response(429,"Retry-After: 1","{\"global\":true,\"retry_after\":1.25}")?
@@ -147,9 +179,9 @@ test "429 bodies, header precision, global and unsigned scope":
  assert(!str.contains(key,"secret"))
 
 test "bad retry values never cause an early unbounded sleep":
- for s in ["-3","null","1.2abc","NaN","1e60","0",""]:
+ for s in ["-3","null","1.2abc","NaN","1e60","0","","01","1e","1."]:
   assert(_ms(s)==0)
- assert(_ms("0.00001")==1)
+ assert(_ms("0.00001")==1&&_ms(" 2.5e-1 ")==250)
  missing=_response(429,"Retry-After: broken")?
  assert(retry_ms(&missing)==0)
  fallback=_response(429,"X-RateLimit-Reset-After: 0.75")?

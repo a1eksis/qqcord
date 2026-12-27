@@ -56,7 +56,7 @@ Once built-in coverage is available, compare its inventory with the current one.
 
 [WebSocket I/O](../src/_gateway_ws.qq) polls for socket readability before entering a timed TLS record read. A partially received record can hold that read until the I/O deadline. [REST cancellation](rest.md) prevents new work and bounds waits. A synchronous in-flight exchange observes its own deadline.
 
-When the SDK supports readiness-aware TLS reads, check partial records, buffered plaintext, idle CPU, heartbeat latency, cancellation and close behavior. Keep the same bounds on framing and queue growth.
+When `TlsStream.read_ready` ships, use it in the [WebSocket reader](../src/_gateway_ws.qq) and drop the single-socket poller. Recheck the cleanup effects of `net.Poller` in the voice test relay. Verify partial records, buffered plaintext, idle CPU, heartbeat latency, cancellation and close behavior. A readable TCP socket can still contain only part of a TLS record. Keep the record deadline and the bounds on framing and queue growth.
 
 ## 10. WebSocket payload ownership
 
@@ -75,6 +75,12 @@ Revisit this once the SDK offers safe in-place replacement for owned values. Che
 QQ handles the TLS connection. Its [macOS verifier](https://github.com/qq-core/qq/blob/v0.8.20/std/_tls_trust.qq) starts `/usr/bin/security verify-cert` to check the chain. The process can write diagnostics to stdout even when the caller only prints JSON. See [QQ issue 48](https://github.com/qq-core/qq/issues/48). For the pinned reference downloads, [the developer tool](../tools/common.qq) selects the system PEM bundle on macOS and checks the expected SHA-256 digest. The library still honors the caller's trust configuration.
 
 Prefer an in-process QQ standard library binding to Apple's [server policy for the requested hostname](https://developer.apple.com/documentation/security/secpolicycreatessl%28_%3A_%3A%29) and [SecTrust evaluation](https://developer.apple.com/documentation/security/sectrustevaluatewitherror%28_%3A_%3A%29). Preserve Keychain trust settings, network fetch policy and explicit CA bundles. Keep blocking trust work off the Gateway event loop. Check trusted, expired, wrong-host and untrusted certificates, timeouts, resource cleanup and clean JSON stdout. Retire the tool workaround after verifying the release on macOS.
+
+## 13. Voice imports from internal SDK modules
+
+[Voice negotiation](../src/_voice_media.qq) uses `std/_tls_x509.is_ip_host` for numeric IPv4 and IPv6 addresses. [RTP](../src/_voice_rtp.qq) and the [relay](../voice_native/tests/relay.qq) use `std/_tls_aes` for AES-GCM. These internal names can change across releases.
+
+Move address validation to a public IP parser when available. Keep UDP discovery restricted to numeric addresses. Once `std/aead` exposes AES-GCM, rerun the packet vectors, both negotiated modes and the encrypted loopback before removing the internal imports.
 
 ## Checking a new SDK
 

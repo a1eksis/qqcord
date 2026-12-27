@@ -40,7 +40,7 @@ test "page through messages":
  assert(r.path(query)?=="/channels/456/messages?before=123&limit=50")
 ```
 
-`discord.body` omits optional fields set to `none`. It preserves empty strings, empty lists, `false` and zero. To explicitly clear a nullable field, give a nested optional an absent inner value. Use `type_` and `uses_` for Discord’s `type` and `uses`. All other names keep their spelling.
+`discord.body` omits optional fields set to `none`. It preserves empty strings, empty lists, `false` and zero. To explicitly clear a nullable field, give a nested optional an absent inner value. Use `type_` for `type`, `uses_` for `uses` and `errors_` for `_errors` in a field validation response. All other names keep their spelling.
 
 ```qq
 import qqcord/lib as discord
@@ -109,7 +109,7 @@ channels(bot *rest.Client,guild_id str) Buf!rest.Error|api uses alloc io net syn
 
 ## Rate limits and retries
 
-The client learns [Discord buckets](https://docs.discord.com/developers/topics/rate-limits) from response headers. A shared limiter reserves remaining quota before each exchange. The lock covers bookkeeping only. Requests to separate channel, guild and webhook IDs can proceed independently. A fresh bucket has no known quota until the first response. Independent processes need their own coordination.
+The client learns [Discord buckets](https://docs.discord.com/developers/topics/rate-limits) from response headers. A shared limiter reserves remaining quota before each exchange. The lock covers bookkeeping only. Requests to separate channel, guild and webhook IDs can proceed independently. The first response supplies the initial quota. If a 429 arrives before Discord identifies the bucket, its wait survives later bucket discovery. Independent processes need their own coordination.
 
 - The client retries confirmed HTTP 429 responses up to `client.retries` times (default 2). `client.max_wait_ms` bounds aggregate waiting per request (default 60,000). A known delay over budget fails with `ratelimited` before sending. If the server just responded and a retry is unaffordable, the caller keeps the HTTP response.
 - A network failure might follow a successful write. The client never automatically replays transport errors. Only set `options.retry_5xx` for calls that can be repeated safely. The default is zero.
