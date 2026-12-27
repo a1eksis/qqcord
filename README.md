@@ -1,7 +1,4 @@
-<h1 align="center">
-  <img src="brand/headset.svg" width="172" alt=""><br>
-  qqcord
-</h1>
+<h1 align="center"><img src="brand/headset.svg" width="211" alt=""><br>qqcord</h1>
 
 <p align="center">Discord bots in <a href="https://qq-lang.com/">qq</a>. One interaction handler for the Gateway and signed HTTP.</p>
 
