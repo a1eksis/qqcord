@@ -73,3 +73,9 @@ An in-process binding to Apple’s [server policy](https://developer.apple.com/d
 [Voice negotiation](../src/_voice_media.qq) uses `std/_tls_x509.is_ip_host` for numeric IPv4 and IPv6 addresses. [RTP](../src/_voice_rtp.qq) and the [relay](../voice_native/tests/relay.qq) use `std/_tls_aes` for AES-GCM. Internal names can change across releases.
 
 Move address validation to a public IP parser when available. Keep UDP discovery restricted to numeric addresses. Once `std/aead` exposes AES-GCM, rerun the packet vectors, both negotiated modes and the encrypted loopback before removing the internal imports.
+
+## 14. Native test libraries on macOS
+
+In QQ 0.8.21, the installed shell launcher drops `DYLD_LIBRARY_PATH` before `qq run` or `qq test` starts. The [voice tests](voice.md#check-locally) can use the compiler directly when loading a local build of libdave. Standalone bot executables work with the usual loader configuration.
+
+Track [QQ issue 49](https://github.com/qq-core/qq/issues/49). When the launcher changes, verify the installed SDK against the native driver tests and the two-client loopback before removing the extra setup.

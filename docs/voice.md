@@ -30,6 +30,14 @@ export DYLD_LIBRARY_PATH="$lib:$fixture"
 
 ## Check locally
 
+On macOS, the QQ 0.8.21 installer’s [shell launcher](limitations.md#14-native-test-libraries-on-macos) clears `DYLD_LIBRARY_PATH`. If you installed with `scripts/install.sh` and use a local libdave build, select the native compiler in your test shell. Replace `$HOME/.qq` with your install prefix if you chose a different one. Skip this step for the unpacked SDK.
+
+```sh
+sdk="$HOME/.qq/current"
+export QQ_STD="$sdk/std"
+export PATH="$sdk/libexec:$PATH"
+```
+
 No Discord account or saved keys are needed. The first suite tests negotiation, packet vectors, heartbeat, resume and errors with in-memory transports. The native integration test creates a two-user MLS group with Discord's external sender. It exchanges key packages, commit and welcome messages, encrypts and decrypts Opus, then checks replay rejection and membership changes.
 
 ```sh
