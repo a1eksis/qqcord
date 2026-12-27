@@ -3,7 +3,6 @@ import std/ed25519
 import std/encoding
 import std/http
 import std/json
-import std/net
 import std/par
 import std/str
 import std/sync
@@ -14,6 +13,8 @@ import _fields as fields
 const MAX_BODY=1_048_576
 const MAX_SKEW=300
 const _TIMEOUT_MS=3000
+const _MAX_REQUESTS=256
+const _REUSE_MS=1000
 
 struct Key: _bytes byte[32]
 struct Response: status uint,body Buf
@@ -109,41 +110,49 @@ Key.respond(req const *http.Req,now uint,handler fn(interactions.Interaction) Bu
  if !interactions.valid_response(kind,reply): return .{status=500}
  .{status=200 body=reply}
 
-struct _Job:
- stream net.TcpStream
+struct _Handlers:
+ workers uint
  signer Key
  handler fn(interactions.Interaction) Buf
  events ?fn(Event) bool
 
-_process(job _Job) uses alloc net io:
- req=http.read_req_timeout(&job.stream,MAX_BODY,_TIMEOUT_MS) catch:
-  limit: {_=http.write_resp_timeout(&job.stream,413,"application/json","",_TIMEOUT_MS);return}
-  badhttp: {_=http.write_resp_timeout(&job.stream,400,"application/json","",_TIMEOUT_MS);return}
-  net: return
- now=time.unix_ms() !_: return
- reply=job.signer.respond(&req,now/1000,job.handler,job.events)
- _=http.write_resp_timeout(&job.stream,reply.status,"application/json",reply.body,_TIMEOUT_MS)
+struct _Job: conn http.Conn,handlers par.Shared<_Handlers>
+
+_process(job _Job) uses alloc net io sync:
+ idle int=_TIMEOUT_MS
+ for i.._MAX_REQUESTS:
+  req=job.conn.read_req(MAX_BODY,idle,_TIMEOUT_MS) catch:
+   limit: {_=job.conn.write_resp(413,"application/json","",false,_TIMEOUT_MS);return}
+   badhttp: {_=job.conn.write_resp(400,"application/json","",false,_TIMEOUT_MS);return}
+   net|eof|timeout: return
+  now=time.unix_ms() !_: return
+  h=job.handlers.as_ref()
+  reply=h.signer.respond(&req,now/1000,h.handler,h.events)
+  // One handle per accepted socket plus the listener. Yield to queued clients.
+  keep=i+1<_MAX_REQUESTS&&reply.status<400&&job.handlers.strong_count()<=h.workers+1
+  job.conn.write_resp(reply.status,"application/json",reply.body,keep,_TIMEOUT_MS) !_: return
+  if !job.conn.is_open(): return
+  idle=_REUSE_MS
 
 struct Server:
  _listener http.Server
  _pool sync.Pool
- _signer Key
- _handler fn(interactions.Interaction) Buf
- _events ?fn(Event) bool
+ _handlers par.Shared<_Handlers>
 
 /// Serve POST /interactions and, when events is supplied, POST /events. Workers may call handlers concurrently.
 listen(public_key str,port uint,handler fn(interactions.Interaction) Buf,events ?fn(Event) bool=none,host str="127.0.0.1",workers uint=4) Server!badkey|net|thread uses alloc io net sync:
  signer=key(public_key)?
  listener=http.serve_listen(host,port)?
  pool=sync.pool_new(workers)?
- .{listener,pool,signer,handler,events}
+ handlers=par.shared(_Handlers{pool.size(),signer,handler,events})
+ .{listener,pool,handlers}
 
 Server.port() uint!net uses net: _listener.port()?
 
 /// Accept one connection and submit it to the bounded worker pool. Dropping the server drains pending jobs.
 Server.accept()!net|thread uses alloc io net sync:
- stream=_listener.accept()?
- par.pool_submit(&_pool,_process,_Job{stream,_signer,_handler,_events}) else thread
+ conn=_listener.accept_conn()?
+ par.pool_submit(&_pool,_process,_Job{conn,_handlers.clone()}) else thread
 
 // Independent Ed25519 fixtures signed by Node's crypto.sign with a zero test seed.
 const _PUBLIC="3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"
@@ -262,4 +271,6 @@ test "signed loopback uses real HTTP and recovers after an unauthenticated reque
  bot.accept()?
  response=ok.read_resp(1024,timeout_ms=5000)?
  assert(response.status==200&&response.body()=="{\"type\":5}")
- assert(response.header("Content-Type")=="application/json")
+ assert(response.header("Content-Type")=="application/json"&&ok.is_open())
+ unsigned=ok.request("POST",host,port,"/interactions","",_COMMAND,1024,timeout_ms=5000)?
+ assert(unsigned.status==401&&!ok.is_open())

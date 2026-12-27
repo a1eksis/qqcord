@@ -56,6 +56,18 @@ Once built-in coverage is available, compare its inventory with the current one.
 
 When the SDK supports readiness-aware TLS reads, check partial records, buffered plaintext, idle CPU, heartbeat latency, cancellation and close behavior. Keep the same bounds on framing and queue growth.
 
+## 10. WebSocket payload ownership
+
+The [frame decoder](../src/_gateway_ws.qq) passes data frames to `std/ws.Reassembler.push_owned`. This preserves the frame buffer but checks complete text for UTF-8 a second time. Control frames need a small copy. Moving the payload out of a protected `ws.Frame` directly requires a memory grant in this SDK.
+
+When the SDK can transfer a validated frame through a safe consuming method, measure a mix of small dispatches, large Unicode messages and interleaved controls. Preserve aggregate size limits and continuation rules. Verify installation with no unsafe grants.
+
+## 11. Owned map updates in a dependency
+
+[Cache inserts](../src/_state_data.qq) use `get_or_put`. Updating an existing row can require a second lookup to replace the buffer. In qq 0.8.20, a helper that replaces a buffer through `*ptr` can pass `qq audit --summary --no-std` because it declares no `mem` effect. The package policy checks explicit dereferences separately and requires a `mem` grant. Check the installed dependency with `qq add ../qqcord --dry-run --json` from a sibling project.
+
+Revisit this once the SDK offers safe in-place replacement for owned values. Check that replacement drops the previous buffer exactly once. Compare inserts, updates and memory retention, and run `python3 tools/consumer.py` from the repository root.
+
 ## Checking a new SDK
 
 Use matching compiler and standard library versions in an isolated checkout. Run `sh tools/check.sh`, repeat the relevant [live or loopback checks](testing.md), then install the candidate revision into a fresh consumer. Update the documented minimum, CI binary and checksum together. Record the release that closed each item.

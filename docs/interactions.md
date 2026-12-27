@@ -16,7 +16,12 @@ qq build -t native --release -o bot examples/app.qq
 
 ```caddyfile
 bot.example.com {
-    reverse_proxy /interactions 127.0.0.1:8080
+    reverse_proxy /interactions 127.0.0.1:8080 {
+        transport http {
+            max_conns_per_host 4
+            keepalive 500ms
+        }
+    }
 }
 ```
 
@@ -26,6 +31,7 @@ bot.example.com {
 ## What the server does
 
 - `server.listen(key, port, handler)` binds to loopback by default. `while true: bot.accept()?` submits one connection per iteration to a bounded pool. Four workers run by default. Handlers can run concurrently. Keep mutable state synchronized and give each worker its own REST client.
+- Each worker handles up to 256 requests on a connection and waits up to one second between requests. The server ends reuse on errors or when other clients are queued. For HTTP/1.1, limit total upstream connections to the worker count across all proxies. Set the proxy’s idle timeout below one second so it retires idle sockets first. Buffer slow uploads at the proxy.
 - QQ checks the Ed25519 signature over the timestamp directly followed by the raw body before decoding JSON. Missing, duplicate, malformed and stale signature headers return HTTP 401. Keep host time synchronized. The maximum clock skew is 300 seconds. The body limit is 1 MiB. Read and write operations each have a three-second timeout.
 - The listener rejects ambiguous routing fields such as duplicate `type` or `data` keys with HTTP 400, including escaped spellings. It answers interaction pings automatically. For other interactions, return a callback `Buf`. Return an empty buffer only after sending a separate REST callback. The listener then returns HTTP 202. Invalid callback types return 500. Never log `x.raw`, `x.token` or URLs containing interaction tokens.
 - [Discord needs an initial response within three seconds](https://docs.discord.com/developers/interactions/receiving-and-responding). For slow work, enqueue a job and return `interactions.deferred(ephemeral=true)` promptly. Use the same interaction token to edit the original response within 15 minutes. A valid signature can arrive again within the freshness window. For example, store the interaction ID as a unique key alongside the queued job, and acknowledge duplicates without adding another job. Share that store across instances.
