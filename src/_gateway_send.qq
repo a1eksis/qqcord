@@ -6,6 +6,7 @@ import intents
 import snowflake
 import std/json
 import std/net
+import std/opt
 import std/par
 import std/str
 import std/sync
@@ -95,8 +96,7 @@ type SendError=badcommand|toolarge|disconnected|ratelimited
 
 pkg Connection.install(wake net.PollWaker) uses alloc io sync:
  guard=_writer.lock()
- w=guard.as_mut()
- guard.set(_Writer{queue=w.queue.clone() ack=w.ack.clone() =wake})
+ _=opt.replace(&guard.as_mut().wake,wake)
 
 Connection._request(req Request)!SendError uses alloc io sync:
  guard=_writer.lock()
