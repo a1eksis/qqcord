@@ -126,8 +126,7 @@ pkg Socket.read(timeout_ms int) ?(byte,Buf)!net|rand|badws uses alloc io net:
    if event.opcode in ws.OP_PING,ws.OP_PONG: return none
    // Keep the close code even if the peer disconnects before receiving the reply.
    if event.opcode==ws.OP_CLOSE: _flush() !_: {}
-   // shortcut: use Event.take_payload when the SDK offers an owning transfer without mem.
-   return (event.opcode,str.buf_from(event.payload))
+   return (event.opcode,event.take_payload())
   if step.state==async.DONE: fail net
   if step.state!=async.READY&&(!_wait(step.events,dl,timeout_ms==0)?||_poll.woken()): return none
  none
@@ -146,11 +145,12 @@ test "upgrade preserves adjacent data and rejects forged or oversized responses"
  wire=str.buf_new()
  ws.server_handshake_resp(key,&wire)
  assert(_upgrade(key,wire.as_str()[..wire.len-1])?==none)
+ multi=str.replace_all(wire.as_str(),"Upgrade: websocket","Upgrade: websocket, chat")
  n=wire.len
  wire.push("extra")
  assert(_upgrade(key,wire)?==n)
  oversized=str.repeat("a",_HEADER)
- for invalid in ["HTTP/1.1 200 OK\r\n\r\n",oversized.as_str()]:
+ for invalid in ["HTTP/1.1 200 OK\r\n\r\n",multi.as_str(),oversized.as_str()]:
   rejected=false
   _=_upgrade(key,invalid) !badws: rejected=true
   assert(rejected)

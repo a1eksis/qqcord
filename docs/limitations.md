@@ -1,6 +1,6 @@
 # QQ upgrade checklist
 
-These notes cover [QQ 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21). Item numbers stay stable so issues can refer to them. See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
+This checkout uses a development SDK newer than [QQ 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21). Item numbers stay stable so issues can refer to them. See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
 
 ## 1. Native UDP
 
@@ -26,7 +26,7 @@ Adopt explicit discriminants when QQ supports assigned numeric values, checked i
 
 [Voice](../src/voice.qq) and [join events](../src/_voice_join.qq) use `std/json_view.read` with duplicate checks. The SDK requires a record of `Field` members. [The field reader](../src/_fields.qq) serves callers that need borrowed raw strings, including a `kind` alias for Discord’s `type`.
 
-[Request records](../src/params.qq) omit absent optionals at every level. With `? ?T` an explicit null clears a field in a JSON body. Both absent and null query parameters are skipped. Nullable records can own text. On QQ 0.8.21, use borrowed elements for request arrays. Its package checker requires a `mem` grant for explicit pointer reads, including reads through a pointer to a fixed array.
+[Request records](../src/params.qq) omit absent optionals at every level. With `? ?T` an explicit null clears a field in a JSON body. Both absent and null query parameters are skipped. Nullable records can own text. [Request arrays](rest.md#optional-parameters) also accept owned values. The writer borrows fields with `f.ptr` and `opt.as_ref` for the duration of a call.
 
 The newer [sparse writer](https://github.com/qq-core/qq/blob/ef97caab13e83a3ba747c768dc1f6cce0591911c/std/serde_view.qq#L97-L115) takes a record root and per-record aliases. qqcord also accepts top-level arrays and applies the same Discord field names throughout a request. Keep those cases working without allocating an alias list on every call.
 
@@ -54,9 +54,7 @@ When built-in coverage arrives, compare inventories. Check generics, private hel
 
 ## 10. WebSocket payload ownership
 
-`std/ws_session` validates and assembles data frames. The [reader](../src/_gateway_ws.qq) copies a completed payload once because moving the protected buffer out of `Event` requires a memory grant in 0.8.21.
-
-[QQ’s development branch](https://github.com/qq-core/qq/blob/ef97caab13e83a3ba747c768dc1f6cce0591911c/std/ws_session.qq#L12-L16) adds `Event.take_payload()`. It can replace the copy once a released SDK includes it. Check fragmented messages, interleaved controls, close frames and installation without unsafe grants.
+The [reader](../src/_gateway_ws.qq) uses `std/ws_session.Event.take_payload()` to move a validated message into the Gateway or voice driver. This removes one copy per completed message and keeps the existing `(byte,Buf)` driver contract.
 
 ## 11. Owned map updates in a dependency
 

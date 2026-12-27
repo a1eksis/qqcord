@@ -14,78 +14,60 @@ _key(name str) str:
   "errors_": "_errors"
   _: name
 
-_write<T>(out *Buf,value T)!badjson uses alloc:
+_write<T>(out *Buf,value const *T)!badjson uses alloc:
  if T.kind=="opt":
-  if x=value: _write(out,x)?
+  if x=opt.as_ref(value): _write(out,x)?
   else: out.push("null")
  elif T.type_id==Buf.type_id||T.kind=="str":
-  str.is_utf8(value) else badjson
-  json.push_str(out,value)
- elif T.kind=="struct": _record(out,&value)?
+  s=if T.kind=="str": *value else: value.as_str()
+  str.is_utf8(s) else badjson
+  json.push_str(out,s)
+ elif T.kind=="struct":
+  out.push_byte('{')
+  first=true
+  for f in T.fields:
+   if f.type.kind=="opt":
+    if *f.ptr(value)==none: continue
+   if !first: out.push_byte(',')
+   first=false
+   json.push_str(out,_key(f.name))
+   out.push_byte(':')
+   _write(out,f.ptr(value))?
+  out.push_byte('}')
  elif T.kind=="array"||T.kind=="slice":
   out.push_byte('[')
-  for i,item in value:
+  for i..(*value).len:
    if i!=0: out.push_byte(',')
-   _write(out,item)?
+   _write(out,&(*value)[i])?
   out.push_byte(']')
- elif T.kind=="float": json.push_f64(out,value as f64) else badjson
- elif T.is_int||T.kind=="bool"||T.is_plain_enum: serde.to_json(&value,out)
+ elif T.kind=="float": json.push_f64(out,*value as f64) else badjson
+ elif T.is_int||T.kind=="bool"||T.is_plain_enum: serde.to_json(value,out)
  else: comptime_error("Unsupported Discord JSON field")
-
-_record<T>(out *Buf,value const *T)!badjson uses alloc:
- out.push_byte('{')
- first=true
- for f in T.fields:
-  if f.type.kind=="opt":
-   if f.get(value)==none: continue
-  if !first: out.push_byte(',')
-  first=false
-  json.push_str(out,_key(f.name))
-  out.push_byte(':')
-  if f.type.has_close: _owned(out,f.ptr(value))?
-  else: _write(out,f.get(value))?
- out.push_byte('}')
-
-_owned<T>(out *Buf,value const *T)!badjson uses alloc:
- if T.type_id==Buf.type_id: _write(out,value.as_str())?
- elif T.kind=="struct": _record(out,value)?
- elif T.kind=="opt":
-  if item=opt.as_ref(value): _owned(out,item)?
-  else: out.push("null")
- else: comptime_error("Use borrowed fields for Discord arrays")
 
 /// Optional fields set to none are omitted. Use ? ?T for a separately nullable field.
 body<T>(value T) Buf!badjson uses alloc:
  out=str.buf_with_cap(128)
- _write(&out,value)?
+ _write(&out,&value)?
  out
 
-_pair<T>(pairs *url.Query,name str,value T) uses alloc:
+_pair<T>(pairs *url.Query,name str,value const *T) uses alloc:
  if T.kind=="opt":
-  if x=value: _pair(pairs,name,x)
+  if x=opt.as_ref(value): _pair(pairs,name,x)
  elif T.kind=="array"||T.kind=="slice":
-  for x in value: _pair(pairs,name,x)
- elif T.type_id==Buf.type_id||T.kind=="str": pairs.add(name,value)
- elif T.kind=="uint": pairs.add_u64(name,value as uint)
- elif T.kind=="int": pairs.add_i64(name,value as int)
- elif T.kind=="bool": pairs.add_bool(name,value)
+  for i..(*value).len: _pair(pairs,name,&(*value)[i])
+ elif T.type_id==Buf.type_id: pairs.add(name,value.as_str())
+ elif T.kind=="str": pairs.add(name,*value)
+ elif T.kind=="uint": pairs.add_u64(name,*value as uint)
+ elif T.kind=="int": pairs.add_i64(name,*value as int)
+ elif T.kind=="bool": pairs.add_bool(name,*value)
  else: comptime_error("Discord query parameters must be text, integers or booleans")
-
-_query_text<T>(value const *T) ?str:
- if T.kind=="opt": _query_text(opt.as_ref(value)?)
- elif T.type_id==Buf.type_id: value.as_str()
- else: comptime_error("Use borrowed fields for Discord query arrays")
 
 /// Encode optional query parameters. Arrays and slices repeat the same key.
 query<T>(params T) Buf uses alloc:
  if T.kind!="struct"||T.type_id==Buf.type_id: comptime_error("Pass a QQ record to query")
  out=str.buf_new()
  pairs=url.query(&out)
- for f in T.fields:
-  name=_key(f.name)
-  if f.type.has_close:
-   if text=_query_text(f.ptr(&params)): pairs.add(name,text)
-  else: _pair(&pairs,name,f.get(params))
+ for f in T.fields: _pair(&pairs,_key(f.name),f.ptr(&params))
  out
 
 // An explicit JSON null sets the outer layer of a nested optional.
@@ -192,10 +174,13 @@ test "sparse updates distinguish omitted fields, null, empty collections, zero a
  assert(false)
 
 struct _Patch: change ? ?_Change,uses_ ?uint
+struct _Authors: author_id Buf[2],before ?Buf
 
-test "nullable records keep owned text and nested wire names":
+test "nullable records and arrays keep owned text and nested wire names":
  for raw in ["{}","{\"change\":null}","{\"change\":{\"type\":1,\"user\":{\"id\":\"7\",\"username\":\"☂\"},\"nick\":null},\"uses\":0}"]:
   assert(body(project<_Patch>(raw)?)?==raw)
+ assert(body(project<_Authors>("{\"author_id\":[\"1\",\"2\"]}")?)?=="{\"author_id\":[\"1\",\"2\"]}")
+ assert(query(_Authors{[str.buf_from("1"),str.buf_from("2")],str.buf_from("3")})=="author_id=1&author_id=2&before=3")
 
 struct _Cursor: after ? ?Buf
 
