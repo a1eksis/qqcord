@@ -1,6 +1,7 @@
 /// Encode sparse Discord objects and query strings directly from QQ records.
 import _fields as fields
 import std/json
+import std/opt
 import std/serde
 import std/str
 import std/url
@@ -41,24 +42,17 @@ _record<T>(out *Buf,value const *T)!badjson uses alloc:
   first=false
   json.push_str(out,_key(f.name))
   out.push_byte(':')
-  if f.type.has_close:
-   if f.type.kind=="opt":
-    if item=f.get(value): _owned(out,&item)?
-   else: _owned(out,f.ptr(value))?
+  if f.type.has_close: _owned(out,f.ptr(value))?
   else: _write(out,f.get(value))?
  out.push_byte('}')
 
 _owned<T>(out *Buf,value const *T)!badjson uses alloc:
  if T.type_id==Buf.type_id: _write(out,value.as_str())?
  elif T.kind=="struct": _record(out,value)?
- elif T.kind=="opt": _nullable(out,value)?
+ elif T.kind=="opt":
+  if item=opt.as_ref(value): _owned(out,item)?
+  else: out.push("null")
  else: comptime_error("Use borrowed fields for Discord arrays")
-
-_nullable<T>(out *Buf,value const *?T)!badjson uses alloc:
- if T.type_id!=Buf.type_id: comptime_error("Use borrowed fields for nullable Discord objects")
- start=out.len
- serde.to_json(value,out)
- str.is_utf8(out.as_str()[start..]) else badjson
 
 /// Optional fields set to none are omitted. Use ? ?T for a separately nullable field.
 body<T>(value T) Buf!badjson uses alloc:
@@ -77,6 +71,11 @@ _pair<T>(pairs *url.Query,name str,value T) uses alloc:
  elif T.kind=="bool": pairs.add_bool(name,value)
  else: comptime_error("Discord query parameters must be text, integers or booleans")
 
+_query_text<T>(value const *T) ?str:
+ if T.kind=="opt": _query_text(opt.as_ref(value)?)
+ elif T.type_id==Buf.type_id: value.as_str()
+ else: comptime_error("Use borrowed fields for Discord query arrays")
+
 /// Encode optional query parameters. Arrays and slices repeat the same key.
 query<T>(params T) Buf uses alloc:
  if T.kind!="struct"||T.type_id==Buf.type_id: comptime_error("Pass a QQ record to query")
@@ -84,9 +83,8 @@ query<T>(params T) Buf uses alloc:
  pairs=url.query(&out)
  for f in T.fields:
   name=_key(f.name)
-  if f.type.type_id==Buf.type_id: pairs.add(name,f.get(params).as_str())
-  elif f.type.kind=="opt"&&f.type.has_close:
-   if x=f.get(params): pairs.add(name,x)
+  if f.type.has_close:
+   if text=_query_text(f.ptr(&params)): pairs.add(name,text)
   else: _pair(&pairs,name,f.get(params))
  out
 
@@ -171,7 +169,7 @@ test "optional fields preserve absent and explicit null while keeping required f
  assert(false)
 
 struct _Member: nick ? ?str,mute ?bool,flags ?uint,roles ?const []str
-struct _Search: content ?str,author_id const []str,limit uint,include_nsfw ?bool,before ?str
+struct _Search: content ?str,author_id const []str,limit uint,include_nsfw ?bool,before ?Buf
 
 test "sparse updates distinguish omitted fields, null, empty collections, zero and false":
  edit=_Member{}
@@ -186,8 +184,22 @@ test "sparse updates distinguish omitted fields, null, empty collections, zero a
  edit.nick=new_name
  raw=body(edit)?
  assert(json.obj_get(raw,"nick")=="\"\"")
- assert(query(_Search{content="A + B" author_id=["1","2"] limit=0 include_nsfw=false})=="content=A%20%2B%20B&author_id=1&author_id=2&limit=0&include_nsfw=false")
+ filters=_Search{content="A + B" author_id=["1","2"] limit=0 include_nsfw=false before=str.buf_from("42")}
+ assert(query(filters)=="content=A%20%2B%20B&author_id=1&author_id=2&limit=0&include_nsfw=false&before=42")
  invalid ?Buf=str.buf_from("\xff")
  bad=_Change{nick=invalid}
  _=body(bad) !badjson: return
  assert(false)
+
+struct _Patch: change ? ?_Change,uses_ ?uint
+
+test "nullable records keep owned text and nested wire names":
+ for raw in ["{}","{\"change\":null}","{\"change\":{\"type\":1,\"user\":{\"id\":\"7\",\"username\":\"☂\"},\"nick\":null},\"uses\":0}"]:
+  assert(body(project<_Patch>(raw)?)?==raw)
+
+struct _Cursor: after ? ?Buf
+
+test "query omits nulls from nullable owned strings":
+ for raw in ["{}","{\"after\":null}"]:
+  assert(query(project<_Cursor>(raw)?)=="")
+ assert(query(project<_Cursor>("{\"after\":\"a +\"}")?)=="after=a%20%2B")

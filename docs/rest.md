@@ -58,7 +58,7 @@ test "clear a nickname without touching mute":
  assert(patch.nick!=none&&patch.nick?==none&&patch.mute==none)
 ```
 
-Pass the resulting buffers as `client.request(route,body,query=query)?`, or supply only the argument you need. Individual text fields accept `str` and `Buf`, including `? ?Buf` for nullable text. For arrays and nullable nested objects, use borrowed `str` fields and slices. `body` serializes the record as written, so use `messages.draft` below for the default mention policy.
+Pass the buffers as `client.request(route,body,query=query)?`, or supply only the argument you need. Text fields accept `str` and `Buf`, even in a nullable record. With `? ?Buf`, an explicit null writes `null` in a JSON body and omits the key in a query. Use borrowed text such as `const []str` for arrays. For the default mention policy, use `messages.draft` below.
 
 ## Write messages
 
