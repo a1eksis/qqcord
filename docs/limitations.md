@@ -1,6 +1,6 @@
 # QQ upgrade checklist
 
-This checkout uses a development SDK newer than [QQ 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21). Item numbers stay stable so issues can refer to them. See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
+This checkout needs a matching compiler and standard library with `std/net.UdpSocket` and `std/ws_session.Event.take_payload()`. For [QQ 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21), use [qqcord v0.3.2](https://github.com/a1eksis/qqcord/releases/tag/v0.3.2). See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
 
 ## 1. Native UDP
 

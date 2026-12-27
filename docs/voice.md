@@ -30,7 +30,7 @@ export DYLD_LIBRARY_PATH="$lib:$fixture"
 
 ## Check locally
 
-On macOS, the QQ 0.8.21 installer’s [shell launcher](limitations.md#14-native-test-libraries-on-macos) clears `DYLD_LIBRARY_PATH`. If you installed with `scripts/install.sh` and use a local libdave build, select the native compiler in your test shell. Replace `$HOME/.qq` with your install prefix if you chose a different one. Skip this step for the unpacked SDK.
+On macOS, if the [shell launcher](limitations.md#14-native-test-libraries-on-macos) clears `DYLD_LIBRARY_PATH`, select the compiler directly. Use the commands below only if `$HOME/.qq/current` contains the [matching SDK](limitations.md). Adjust the install prefix as needed. Skip this step for an unpacked SDK.
 
 ```sh
 sdk="$HOME/.qq/current"
@@ -77,15 +77,17 @@ Import `qqcord/voice` and `voice_native/lib as native`. To use [the probe](../ex
 
 ### Update a vendored driver
 
-The driver's source lives inside `vendor/qqcord`. To upgrade both packages together on QQ 0.8.21, start in the application directory.
+The driver ships inside `vendor/qqcord`. Start in your application directory to upgrade both packages together.
 
 1. Run `qq rm voice_native` to detach the path dependency. QQ keeps its existing grants.
 2. Move `vendor/qqcord` and `vendor/voice_native` to a backup directory. Repeat [`qq add`](../README.md#getting-started) with the new qqcord tag, then run `qq vendor`.
 3. Run `qq add vendor/qqcord/voice_native` and `qq vendor` again. Check that the versions in `qq.lock` match and run `qq sync --locked` and `qq pkg-verify`.
 
+If you call `Media.udp_connect`, `udp_send` or `udp_receive` directly, declare `uses io net`. QQ now provides the socket. You can drop `-l dl` from manual builds.
+
 ## Join, send and receive
 
-In qqcord 0.3, functions that call `voice.connect` or `call.resume` need `uses alloc io net sync` for the WebSocket poller. The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with an ephemeral public key pinned to the test server. For Discord, omit the third argument to `voice.connect` and use the default trust store.
+Functions that call `voice.connect` or `call.resume` need `uses alloc io net sync` for the WebSocket poller. The [probe](../examples/voice.qq) shows Gateway coordination. The [loopback peer](../voice_native/tests/peer.qq) shows the media event loop, with an ephemeral public key pinned to the test server. For Discord, omit the third argument to `voice.connect` and use the default trust store.
 
 1. Enable `intents.GUILD_VOICE_STATES`. Start `pending=voice.join(guild,channel,user)?` using decimal strings and the bot's own user ID from `READY.user.id`. Call `conn.voice(guild,channel)?` on the main Gateway.
 2. Feed `pending.update(event.name(),event.data())?` until both matching dispatches arrive. A null endpoint waits for the replacement. On `left` the bot left or moved. Use fresh credentials on every join or move. Never log voice events, tokens or session keys.
