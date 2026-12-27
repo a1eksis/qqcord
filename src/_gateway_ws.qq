@@ -214,9 +214,9 @@ test "a split header survives an idle poll and a large binary message precedes p
  ws.encode_server_frame(true,ws.OP_CLOSE,"\x0f\xa4",&wire)
  peer.write_all(wire.as_str()[1..])?
  kind,msg=socket.read(1000)? else fail missing
- assert(kind==ws.OP_BIN&&msg==payload.as_str())
  close,code=socket.read(1000)? else fail missing
  assert(close==ws.OP_CLOSE&&code=="\x0f\xa4")
+ assert(kind==ws.OP_BIN&&msg==payload.as_str())
  wire.clear()
  _=peer.read_record_timeout(&wire,1000)?
  reply,n=ws.decode_client_frame(wire)?
