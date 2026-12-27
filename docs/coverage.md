@@ -34,4 +34,4 @@ Use `qq run -t native tools/check.qq -- list` for a machine-readable index of op
 
 These counts measure discovery, wire bindings and selected constants. They do not prove every request body, status, event field, cache transition, rate limit, permission combination or deployment works against Discord. The schema index exposes upstream definitions as JSON. QQ applications choose their own projections. Unknown dispatches pass through and the [cache](state.md) updates only the collections listed there.
 
-The Gateway uses JSON. The optional [voice driver](voice.md) needs POSIX UDP and libdave. See [testing](testing.md) for the opt-in live paths. `tools/coverage.qq` measures QQ function entry in an instrumented native build. It does not measure source lines, branches or end-to-end coverage.
+The Gateway uses JSON. The optional [voice driver](voice.md) uses QQ’s UDP sockets and libdave. See [testing](testing.md) for the opt-in live paths. `tools/coverage.qq` measures QQ function entry in an instrumented native build. It does not measure source lines, branches or end-to-end coverage.

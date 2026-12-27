@@ -109,7 +109,7 @@ _Server.start(udp *relay.Relay,id uint,credentials str) _Client!net|rand uses ne
  c.text(2,ready)?
  udp.discover(&c.media)?
  selected=c.expect(1)?
- assert(selected==f"{{\"protocol\":\"udp\",\"data\":{{\"address\":\"127.0.0.1\",\"port\":{c.media.port()},\"mode\":\"{_AES}\"}}}}")
+ assert(selected==f"{{\"protocol\":\"udp\",\"data\":{{\"address\":\"127.0.0.1\",\"port\":{c.media.addr.port},\"mode\":\"{_AES}\"}}}}")
  c.text(11,"{\"user_ids\":[\"100\",\"200\"]}",true)?
  c.binary(25,credentials)?
  key=serde.to_json_buf(&c.media.key)
@@ -155,7 +155,7 @@ _Client.finish()!net uses io net alloc:
 main()!net|rand|thread|badlen|badtag uses alloc net io sync:
  s=_Server{listen=net.listen("127.0.0.1",0)?}
  ed25519.keygen(s.seed[..],s.pk[..])?
- udp=relay.open(s.listen.fd)?
+ udp=relay.open()?
  port=s.listen.port()?
  f=sender.new()
  defer: sender.close(f)

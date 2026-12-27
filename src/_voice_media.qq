@@ -1,9 +1,9 @@
 /// UDP negotiation, DAVE transitions and Opus transport for Voice Gateway v8.
 
 import std/bytes
-import std/_tls_x509: is_ip_host
 import std/json
 import std/map
+import std/net
 import std/str
 import std/ws
 import _voice_join: envelope,field,id,number
@@ -34,13 +34,17 @@ pkg struct Stream<M>:
 pkg new_stream<M>(media *M,user,channel uint,stage bool=false) Stream<M>:
  .{=media =user =channel =stage _sources=map.u64_new() _users=map.u64_new()}
 
+_address(ip str,port uint)!badvoice:
+ port>0 else badvoice
+ _=net.udp_addr(ip,port) !net: fail badvoice
+
 _discovery(data str,ssrc uint) (str,uint)!badvoice:
  data.len==74&&bytes.read_u16_be(data,0)==2&&bytes.read_u16_be(data,2)==70 else badvoice
  bytes.read_u32_be(data,4)==ssrc else badvoice
  end=str.index_of_byte(data[8..72],0) else badvoice
  ip=data[8..8+end]
  port=bytes.read_u16_be(data,72)
- is_ip_host(ip)&&port>0 else badvoice
+ _address(ip,port)?
  (ip,port)
 
 Stream<M>._select<S>(socket *S,d str,now uint)!Error:
@@ -48,7 +52,8 @@ Stream<M>._select<S>(socket *S,d str,now uint)!Error:
  next=number(d,"ssrc")?
  ip=field(d,"ip")?
  port=number(d,"port")?
- 0<next<=0xffff_ffff&&0<port<=65535&&is_ip_host(ip) else badvoice
+ 0<next<=0xffff_ffff else badvoice
+ _address(ip,port)?
  modes=json.obj_get(d,"modes") else badvoice
  _mode=rtp.mode(modes)?
  media.udp_connect(ip,port) else net

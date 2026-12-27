@@ -4,4 +4,4 @@ entry = "src/lib.qq"
 src = "src"
 
 [link]
-libs = ["dave", "dl"]
+libs = ["dave"]

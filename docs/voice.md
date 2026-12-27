@@ -2,7 +2,7 @@
 
 `qqcord/voice` handles [Voice Gateway v8](https://docs.discord.com/developers/topics/voice-connections), UDP discovery, authenticated RTP and [DAVE](https://daveprotocol.com/) transitions. Audio is stereo Opus at 48 kHz. Bring an encoder or decoder for PCM.
 
-The optional [voice_native](../voice_native) package is written in QQ and calls POSIX sockets and Discord's libdave directly. The main package has no native dependencies or unsafe grants. The driver targets macOS and Linux and uses QQ 0.8.21's native backend. It installs a process-wide quiet log sink for libdave because the default sink prints MLS traffic.
+The optional [voice_native](../voice_native) package uses `std/net.UdpSocket` and Discord’s libdave. The main package has no native dependencies or unsafe grants. The driver targets macOS and Linux and uses QQ’s native backend. It installs a process-wide quiet log sink for libdave because the default sink prints MLS traffic.
 
 ## Install libdave
 
@@ -116,6 +116,6 @@ For this standalone example, link the optional driver explicitly from the reposi
 
 ```sh
 out="$(mktemp -d)"
-qq build -t native -L "$lib" -l dave -l dl -o "$out/probe" examples/voice.qq
+qq build -t native -L "$lib" -l dave -o "$out/probe" examples/voice.qq
 "$out/probe"
 ```

@@ -1,10 +1,11 @@
-/// Optional POSIX UDP and Discord libdave driver for qqcord/voice.
+/// Optional QQ UDP and Discord libdave driver for qqcord/voice.
 
 import std/box
 import std/map
+import std/net
+import std/os
 import std/str
 import _ffi: borrow,input,pointer
-import _udp
 
 pkg extern struct DAVESessionHandle_s
 pkg extern struct DAVEKeyRatchetHandle_s
@@ -58,7 +59,8 @@ _Peer.close() uses alloc: trust {_drop_receiver(borrow(handle))}
 
 /// Owns the UDP socket, MLS group and media ratchets. Keep on the calling thread.
 struct Media:
- _socket _udp.Socket
+ _thread os.ThreadBound
+ _socket net.UdpSocket
  _session *DAVESessionHandle_s
  _sender *DAVEEncryptorHandle_s
  _pending *DAVEKeyRatchetHandle_s
@@ -82,7 +84,7 @@ media() Media!dave uses alloc:
    _destroy(session)
    fail dave
   _passthrough(sender,false)
-  Media{_socket=_udp.socket() _session=session _sender=sender _pending=0 as *DAVEKeyRatchetHandle_s _failed=failed _peers=map.new<uint,_Peer>()}
+  Media{_session=session _sender=sender _pending=0 as *DAVEKeyRatchetHandle_s _failed=failed _peers=map.new<uint,_Peer>()}
 
 Media._clear_pending() uses alloc:
  trust:
@@ -98,9 +100,30 @@ Media.close() uses io alloc:
   _destroy(borrow(_session))
  _failed.close()
 
-Media.udp_connect(host str,port uint) bool uses net: _socket.connect(host,port)
-Media.udp_send(packet str) bool uses net: _socket.send(packet)
-Media.udp_receive(out bytes,wait_ms uint) int uses net: _socket.receive(out,wait_ms)
+Media.udp_connect(host str,port uint) bool uses io net:
+ _socket.fd()<0&&port>0 else return false
+ addr=net.udp_addr(host,port) !_: return false
+ socket=net.udp_bind(if addr.v6: "::" else: "0.0.0.0",0) !_: return false
+ socket.connect(addr) !_: return false
+ drop_val(&_socket)
+ _socket=socket
+ true
+
+Media.udp_send(packet str) bool uses net io:
+ 0<packet.len<=65507 else return false
+ n=_socket.try_send(packet) !_: return false
+ n==packet.len
+
+Media.udp_receive(out bytes,wait_ms uint) int uses net io:
+ out.len>0&&wait_ms<=2147483647 else return -1
+ packet net.Datagram
+ if wait_ms==0:
+  packet=_socket.try_receive(out) !wouldblock: return 0 !net: return -1
+ else:
+  until=net.deadline_after(wait_ms as int) !_: return -1
+  packet=_socket.receive(out,until) !deadline: return 0 !net: return -1
+ if packet.truncated: return 0
+ packet.n as int
 
 // fmt_u64 writes to the tail, leaving the last byte of a fresh buffer as NUL.
 _user_id(user uint,buf *[21]byte) const *byte uses mem: str.fmt_u64(user,(*buf)[..20]).ptr
@@ -252,9 +275,16 @@ test "the MLS failure callback stays with its session across moves":
 test "connected loopback UDP respects input limits and read deadlines":
  m=media()?
  assert(!m.udp_connect("127.0.0.1",0))
- assert(m.udp_connect("127.0.0.1",1))
+ use peer=net.udp_bind("127.0.0.1",0)?
+ assert(m.udp_connect("127.0.0.1",peer.local_addr()?.port))
  assert(!m.udp_connect("127.0.0.1",2))
  assert(!m.udp_send(""))
  out byte[4]
  assert(m.udp_receive(out[..],0)==0&&m.udp_receive(out[..],1)==0)
  assert(m.udp_receive(out[..0],0)<0&&m.udp_receive(out[..],0x8000_0000)<0)
+ assert(m.udp_send("ping"))
+ req=peer.receive_from(out[..],net.deadline_after(1000)?)?
+ assert(!req.truncated&&req.n==4&&out[..] as str=="ping")
+ assert(peer.try_send_to("extra",req.peer)?==5&&m.udp_receive(out[..],1000)==0)
+ assert(peer.try_send_to("pong",req.peer)?==4&&m.udp_receive(out[..],1000)==4)
+ assert(out[..] as str=="pong")

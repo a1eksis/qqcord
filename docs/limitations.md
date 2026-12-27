@@ -4,9 +4,7 @@ This checkout uses a development SDK newer than [QQ 0.8.21](https://github.com/q
 
 ## 1. Native UDP
 
-[Voice](voice.md) uses a small [POSIX adapter](../voice_native/src/_udp.qq) and a [loopback relay](../voice_native/tests/relay.qq), both written in QQ. Only the optional driver requires native grants. It works on macOS and Linux.
-
-When `std/net` exposes UDP, replace both implementations and remove the errno lookup, platform constants and `dl` link flags. Check address families, source selection, truncated packets, timeouts, reconnects and cleanup. Repeat the two-client loopback and a muted join. Discord’s libdave remains a separate dependency for encrypted voice.
+[The voice driver](../voice_native/src/lib.qq) and [loopback relay](../voice_native/tests/relay.qq) use `std/net.UdpSocket`. Only the optional driver calls Discord’s libdave. It no longer needs a separate POSIX adapter or a `dl` link flag.
 
 ## 2. Stateful DEFLATE
 
@@ -68,9 +66,9 @@ An in-process binding to Apple’s [server policy](https://developer.apple.com/d
 
 ## 13. Voice imports from internal SDK modules
 
-[Voice negotiation](../src/_voice_media.qq) uses `std/_tls_x509.is_ip_host` for numeric IPv4 and IPv6 addresses. [RTP](../src/_voice_rtp.qq) and the [relay](../voice_native/tests/relay.qq) use `std/_tls_aes` for AES-GCM. Internal names can change across releases.
+[Voice negotiation](../src/_voice_media.qq) uses the public `std/net.udp_addr` parser for numeric IPv4 and IPv6 addresses. [RTP](../src/_voice_rtp.qq) and the [relay](../voice_native/tests/relay.qq) use `std/_tls_aes` for AES-GCM. Internal names can change across releases.
 
-Move address validation to a public IP parser when available. Keep UDP discovery restricted to numeric addresses. Once `std/aead` exposes AES-GCM, rerun the packet vectors, both negotiated modes and the encrypted loopback before removing the internal imports.
+Once `std/aead` exposes AES-GCM, rerun the packet vectors, both negotiated modes and the encrypted loopback before removing the internal imports.
 
 ## 14. Native test libraries on macOS
 
