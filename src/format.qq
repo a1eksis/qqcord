@@ -26,9 +26,7 @@ _command(path str) bool:
  count=0
  for part in str.split_by(path,' '):
   count++
-  if count>3||!fields.fits(part,1,32): return false
-  for c in part:
-   if c<128&&!('a'<=c<='z'||str.is_digit(c)||c in '-','_'): return false
+  if count>3||part==""||fields.length(part,32,identifier=true)==none: return false
  count>0
 
 /// Pass a command name with up to two space-separated subcommand segments.
@@ -239,7 +237,7 @@ test "command mentions accept a command, optional group and subcommand":
   it=tokens(text)
   item=it.next()?
   assert(item.kind==Kind.command&&item.id=="18446744073709551615"&&item.name==name)
- for name in ["","a b c d","aa  bb","Upper","a:b","a>b","a/b","123456789012345678901234567890123","\xff"]:
+ for name in ["","a b c d","aa  bb","Upper","Δ","🐿","a:b","a>b","a/b","123456789012345678901234567890123","\xff"]:
   _=command(name,"1") catch {badformat: continue}?
   assert(false)
  _=command("name","0") !badid: return

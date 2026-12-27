@@ -172,11 +172,15 @@ test "partial header awaits input and a masked server frame is invalid":
  _=input.next() !badws: return
  assert(false)
 
-test "orphan continuation is invalid":
- input=_Input{wire=str.buf_new() messages=ws.reassembler()}
- ws.encode_server_frame(true,ws.OP_CONT,"bad",&input.wire)
- _=input.next() catch {badws: return}?
- assert(false)
+test "continuations require an active message and data frames cannot interrupt it":
+ for opcode in [ws.OP_CONT,ws.OP_BIN,ws.OP_TEXT]:
+  input=_Input{wire=str.buf_new() messages=ws.reassembler()}
+  if opcode!=ws.OP_CONT:
+   ws.encode_server_frame(false,ws.OP_TEXT,"partial",&input.wire)
+   assert(input.next()?==none)
+  ws.encode_server_frame(true,opcode,"bad",&input.wire)
+  _=input.next() catch {badws: continue}?
+  assert(false)
 
 test "TLS loopback exchanges ping, application data and an orderly close":
  listen=net.listen("127.0.0.1",0)?

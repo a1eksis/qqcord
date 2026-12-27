@@ -154,6 +154,15 @@ _wait(ctx ?*context.Context,ms uint)!canceled|deadline uses alloc io sync:
   time.sleep_ms(delay as uint)
   ms-=delay as uint
 
+_reserve(limiter *limits.Limiter,r Route,ctx ?*context.Context,timeout_ms int,budget uint) (int,uint)!ratelimited|canceled|deadline uses alloc io sync:
+ while true:
+  timeout=_timeout(ctx,timeout_ms)?
+  delay=limiter.reserve(r)
+  if delay==0: return (timeout,budget)
+  delay<=budget else ratelimited
+  _wait(ctx,delay)?
+  budget-=delay
+
 // Never replay a transport error. Retrying an explicit 5xx requires a per-call opt in.
 _exchange<T>(pool *T,limiter *limits.Limiter,r Route,address,headers,body str,max_body uint,timeout_ms int,retries,budget uint,options ?Options=none) http.Resp!Error uses io net alloc sync:
  ctx ?*context.Context=none
@@ -162,28 +171,22 @@ _exchange<T>(pool *T,limiter *limits.Limiter,r Route,address,headers,body str,ma
   ctx=extra.ctx
   attempts=extra.retry_5xx
  backoff=250
+ timeout,left=_reserve(limiter,r,ctx,timeout_ms,budget)?
  while true:
-  timeout=_timeout(ctx,timeout_ms)?
-  delay=limiter.reserve(r)
-  delay<=budget else ratelimited
-  if delay>0:
-   _wait(ctx,delay)?
-   budget-=delay
-   continue
   incoming=pool.request(r.method,address,headers,body,max_body,timeout)?
   response=_decompress(incoming,max_body)?
   wait=limiter.observe(r,&response)
-  if wait>0&&wait<=budget&&retries>0:
+  if wait>0&&wait<=left&&retries>0:
    retries--
-   continue
-  if 500<=response.status<600&&attempts>0&&backoff<=budget:
+  elif 500<=response.status<600&&attempts>0&&backoff<=left:
    _wait(ctx,backoff)?
-   budget-=backoff
+   left-=backoff
    backoff*=2
    backoff min=8000
    attempts--
-   continue
-  return response
+  else: return response
+  // Other workers and bucket resets can extend the wait beyond Retry-After.
+  timeout,left=_reserve(limiter,r,ctx,timeout_ms,left) catch {ratelimited: return response}?
 
 Client._prepare(r Route,content_type,query,reason str,options ?Options) (Buf,Buf)!badpath|badheader|auth uses alloc:
  path=r.path(query)?
@@ -215,14 +218,14 @@ Client.send(channel_id,content str) Buf!Error|api uses io net alloc sync:
 
 import std/mock
 
-struct _Fixture: calls,failures uint
+struct _Fixture: calls,failures uint,reset str
 
 _Fixture.request(method,address,headers,body str,limit uint,timeout int) http.Resp!badhttp|limit uses alloc:
  assert(method=="POST"&&address=="https://discord.com/api/v10/channels/1/messages")
  assert(headers=="test"&&body=="{}"&&timeout==100)
  calls++
  if calls<=failures:
-  return http.parse_resp_buf(str.buf_from("HTTP/1.1 429 Rate Limited\r\nRetry-After: 0.125\r\nContent-Length: 2\r\n\r\n{}"),limit)?
+  return http.parse_resp_buf(f"HTTP/1.1 429 Rate Limited\r\nRetry-After: 0.125\r\n{reset}Content-Length: 2\r\n\r\n{{}}",limit)?
  http.parse_resp_buf(str.buf_from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),limit)?
 
 test "429 waits for the bucket and retries the same POST with a finite budget":
@@ -236,6 +239,10 @@ test "429 waits for the bucket and retries the same POST with a finite budget":
  fixture.failures=9
  last=_exchange(&fixture,&rule,r,url,"test","{}",4096,100,0,500)?
  assert(last.status==429&&retry_after_ms(&last)==125&&fixture.calls==3)
+ fixture.reset="X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 60\r\n"
+ busy=_exchange(&fixture,&rule,r,url,"test","{}",4096,100,2,2000)?
+ assert(busy.status==429&&busy.body()=="{}"&&busy.header("Retry-After")=="0.125")
+ assert(rule.wait_ms(r)==60000&&fixture.calls==4)
  _=_exchange(&fixture,&rule,r,url,"test","{}",4096,100,2,10) catch {ratelimited: return}?
  assert(false)
 

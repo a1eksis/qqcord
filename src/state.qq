@@ -11,8 +11,11 @@ import _wire as wire
 import permissions as perms
 import snowflake
 
+struct _Ready: user,guilds,private_channels str
+struct _Sync: guild_id,channel_ids,threads,members str
 struct _GuildEvent: id,unavailable str
 struct _ChannelEvent: id,guild_id str
+struct _MessageEvent: channel_id,guild_id,id,ids,last_pin_timestamp str
 struct _Chunk: guild_id,members,presences str
 struct _VoiceUpdate: guild_id,user_id,channel_id str
 struct _Parent: id uint
@@ -153,11 +156,10 @@ _Guild.member_event(event,doc,user,id str)!badevent uses alloc:
    // An uncached member may leave a partially populated guild.
    if had||members.len()<(if count_at==0: wire.number(raw,"member_count")??0 else: total): count(false)?
   "GUILD_MEMBER_ADD"|"GUILD_MEMBER_UPDATE":
-   joined=event=="GUILD_MEMBER_ADD"&&!members.has(id)
-   data.set(&members,id,doc)?
-   if joined: count(true)?
+   inserted=data.set(&members,id,doc)?
+   if inserted&&event=="GUILD_MEMBER_ADD": count(true)?
   "PRESENCE_UPDATE":
-   data.set(&presences,id,doc)?
+   _=data.set(&presences,id,doc)?
    if prior=members.get_ref(id):
     changes=json.obj_iter(user)
     _=changes.next()
@@ -322,6 +324,11 @@ _numeric(text str) uint!badevent:
  id=wire.unquote(text) else badevent
  snowflake.parse(id) !_: fail badevent
 
+_Message.update(doc str)!badevent uses alloc:
+ merged=data.merge(raw,doc)?
+ raw.close()
+ raw=merged
+
 _Channel.record(event,doc,mid str,limit uint)!badevent uses alloc:
  if event=="MESSAGE_DELETE_BULK":
   ids Vec<uint>
@@ -334,12 +341,7 @@ _Channel.record(event,doc,mid str,limit uint)!badevent uses alloc:
  if event=="MESSAGE_DELETE":
   _=erase(id)
   return
- if old=messages.get_mut(id):
-  merged=data.merge(old.raw.as_str(),doc)?
-  before=old.prev
-  after=old.next
-  messages.set(id,.{before,after,merged})
-  return
+ if old=messages.get_mut(id): return old.update(doc)?
  if event!="MESSAGE_CREATE": return
  payload=if messages.len==limit: erase(first) else: str.buf_new()
  // Reuse an evicted buffer of similar size without retaining outlier payloads.
@@ -363,7 +365,7 @@ _thread_user(doc,me str) str!badevent:
 
 _Channel.thread_update(doc,me str)!badevent uses alloc:
  id=_thread_user(doc,me)?
- data.set(&members,id,doc)?
+ _=data.set(&members,id,doc)?
  if id==me&&raw.len>0:
   merged=members.get_ref(id) else badevent
   next=data.field(raw,"member",merged.as_str())?
@@ -407,8 +409,8 @@ _thread_members(channels *OwnedStrMap<_Channel>,guilds *OwnedStrMap<_Guild>,id,d
  for row in added:
   ch.thread_update(row.raw,me)?
   if g=guilds.get_mut(ch.guild.as_str()):
-   if row.member!="": data.set(&g.members,row.id,row.member)?
-   if row.presence!="": data.set(&g.presences,row.id,row.presence)?
+   if row.member!="": _=data.set(&g.members,row.id,row.member)?
+   if row.presence!="": _=data.set(&g.presences,row.id,row.presence)?
  for user in removed: ch.remove_user(user,me)?
  if g=guilds.get_mut(ch.guild.as_str()): g.track(id,ch)
 
@@ -423,23 +425,22 @@ _forget_user(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,gid,uid
  for id in stale.into_iter(): _=g.populated.remove(id)
 
 Cache._sync(doc str)!badevent uses alloc:
- gid=wire.field(doc,"guild_id") else badevent
+ sync=fields.read<_Sync>(doc) else badevent
+ gid=wire.id(sync.guild_id) else badevent
  parents=collections.u64_set()
- ids=json.obj_get(doc,"channel_ids")
- if list=ids:
-  it=json.arr_iter(list)
+ all=sync.channel_ids==""
+ if !all:
+  it=json.arr_iter(sync.channel_ids)
   while item=it.next(): _=parents.add(_numeric(item)?)
   it.ok() else badevent
- all=ids==none
- threads=json.obj_get(doc,"threads") else badevent
  rows Vec<(str,str)>
  next OwnedStrMap<_Parent>
- _channels_from(threads,gid,true,&_channels,&next,&rows)?
+ _channels_from(sync.threads,gid,true,&_channels,&next,&rows)?
  if !all:
   for _,parent in next: parents.has(parent.id) else badevent
  me_id=str.buf_from(wire.field(_me)??"")
  joined OwnedStrMap<str>
- it=json.arr_iter(json.obj_get(doc,"members")??"[]")
+ it=json.arr_iter(if sync.members=="": "[]" else: sync.members)
  while member=it.next():
   id=wire.field(member) else badevent
   who=_thread_user(member,me_id)?
@@ -507,17 +508,17 @@ _update_channel(guilds *OwnedStrMap<_Guild>,channels *OwnedStrMap<_Channel>,doc,
    if (wire.number(forum.raw.as_str(),"type")??0) in 15,16: forum.latest(cid)?
 
 Cache._ready(doc str)!badevent uses alloc:
- user=json.obj_get(doc,"user") else badevent
- wire.field(user)!=none else badevent
+ ready=fields.read<_Ready>(doc) else badevent
+ wire.field(ready.user)!=none else badevent
  guilds OwnedStrMap<_Guild>
- it=json.arr_iter(json.obj_get(doc,"guilds")??"[]")
+ it=json.arr_iter(if ready.guilds=="": "[]" else: ready.guilds)
  while entry=it.next():
   gid,_=_guild_event(entry)?
   guilds.set(gid,.{raw=str.buf_from(entry)})
  it.ok() else badevent
  channels OwnedStrMap<_Channel>
- if private=json.obj_get(doc,"private_channels"):
-  dm=json.arr_iter(private)
+ if ready.private_channels!="":
+  dm=json.arr_iter(ready.private_channels)
   while item=dm.next():
    id=wire.field(item) else badevent
    ch=_channel()
@@ -525,11 +526,45 @@ Cache._ready(doc str)!badevent uses alloc:
    channels.set(id,ch)
   dm.ok() else badevent
  _me.clear()
- _me.push(user)
+ _me.push(ready.user)
  _guilds.close()
  _guilds=guilds
  _channels.close()
  _channels=channels
+
+Cache._message(name,doc str)!badevent uses alloc:
+ pins=name=="CHANNEL_PINS_UPDATE"
+ if _limit==0&&(!pins&&name!="MESSAGE_CREATE"||_channels.is_empty()): return
+ e=fields.read<_MessageEvent>(doc) else badevent
+ // A hit in the canonical index already validates the channel ID.
+ id=wire.unquote(e.channel_id) else badevent
+ gid=wire.unquote(e.guild_id)??""
+ mid=if name=="MESSAGE_DELETE_BULK": e.ids else: e.id
+ if ch=_channels.get_mut(id):
+  if e.guild_id!="":
+   ch.accepts(gid)&&(ch.guild.len>0||snowflake.valid(gid)) else badevent
+  if pins:
+   if ch.raw.len>0:
+    stamp=if e.last_pin_timestamp=="": "null" else: e.last_pin_timestamp
+    ch.replace(data.field(ch.raw.as_str(),"last_pin_timestamp",stamp)?)
+   return
+  if _limit!=0: ch.record(name,doc,mid,_limit)?
+  elif wire.id(mid)==none: fail badevent
+  if name=="MESSAGE_CREATE": ch.latest(mid)?
+  elif ch.raw.len==0&&ch.messages.len==0:
+   _remove(&_channels,&_guilds,id,0)
+   return
+  if ch.guild.len!=0||gid=="": return
+  if name!="MESSAGE_CREATE"&&(name!="MESSAGE_UPDATE"||!ch.messages.has(_numeric(mid)?)): return
+  ch.guild.push(gid)
+ else:
+  snowflake.valid(id)&&(e.guild_id==""||snowflake.valid(gid)) else badevent
+  if name!="MESSAGE_CREATE"||_limit==0: return
+  next=_channel()
+  next.guild.push(gid)
+  next.record(name,doc,mid,_limit)?
+  _channels.set(id,next)
+ if gid!="": _guilds.get_or_put(gid,.{}).channels.set(id,.{})
 
 /// Apply the name and d value of a Gateway dispatch. Ignore uncached event kinds.
 Cache.apply(name,doc str)!badevent uses alloc:
@@ -564,15 +599,15 @@ Cache.apply(name,doc str)!badevent uses alloc:
    if v.channel_id=="null": _=g.voices.remove(id)
    else:
     wire.id(v.channel_id)!=none else badevent
-    data.set(&g.voices,id,doc)?
+    _=data.set(&g.voices,id,doc)?
   "GUILD_MEMBERS_CHUNK":
    chunk=fields.read<_Chunk>(doc) else badevent
    gid=wire.id(chunk.guild_id) else badevent
    g=_guilds.get_mut(gid) else return
    entries=data.chunk(chunk.members)?
    statuses=data.chunk(chunk.presences)?
-   for row in entries: data.set(&g.members,row.0,row.1)?
-   for row in statuses: data.set(&g.presences,row.0,row.1)?
+   for row in entries: _=data.set(&g.members,row.0,row.1)?
+   for row in statuses: _=data.set(&g.presences,row.0,row.1)?
   "GUILD_ROLE_CREATE"|"GUILD_ROLE_UPDATE"|"GUILD_ROLE_DELETE"|"GUILD_EMOJIS_UPDATE"|"GUILD_STICKERS_UPDATE":
    gid=wire.field(doc,"guild_id") else badevent
    g=_guilds.get_mut(gid) else return
@@ -584,33 +619,13 @@ Cache.apply(name,doc str)!badevent uses alloc:
    id,owner,_=_channel_event(doc,&_channels)?
    parent=if name=="CHANNEL_DELETE": snowflake.parse(id) !_: fail badevent else: 0
    _remove(&_channels,&_guilds,id,parent,owner)
-  "CHANNEL_PINS_UPDATE":
-   id=wire.field(doc,"channel_id") else badevent
-   ch=_channels.get_mut(id) else return
-   if ch.raw.len==0: return
-   next=data.field(ch.raw.as_str(),"last_pin_timestamp",json.obj_get(doc,"last_pin_timestamp")??"null")?
-   ch.replace(next)
   "THREAD_LIST_SYNC": _sync(doc)?
   "THREAD_MEMBER_UPDATE"|"THREAD_MEMBERS_UPDATE":
    id,_,_=_channel_event(doc,&_channels)?
    uid=str.buf_from(wire.field(_me)??"")
    _thread_members(&_channels,&_guilds,id,doc,uid,name=="THREAD_MEMBER_UPDATE")?
-  "MESSAGE_CREATE"|"MESSAGE_UPDATE"|"MESSAGE_DELETE"|"MESSAGE_DELETE_BULK":
-   if _limit==0&&(name!="MESSAGE_CREATE"||_channels.is_empty()): return
-   key=if name=="MESSAGE_DELETE_BULK": "ids" else: "id"
-   cid,mid=json.obj_get_pair(doc,"channel_id",key) else badevent
-   id=wire.id(cid) else badevent
-   if ch=_channels.get_mut(id):
-    if _limit!=0: ch.record(name,doc,mid,_limit)?
-    elif wire.id(mid)==none: fail badevent
-    if name=="MESSAGE_CREATE": ch.latest(mid)?
-    elif ch.raw.len==0&&ch.messages.len==0: _remove(&_channels,&_guilds,id,0)
-   elif name=="MESSAGE_CREATE"&&_limit!=0:
-    next=_channel()
-    next.guild.push(wire.field(doc,"guild_id")??"")
-    next.record(name,doc,mid,_limit)?
-    if next.guild.len>0: _guilds.get_or_put(next.guild.as_str(),.{}).channels.set(id,.{})
-    _channels.set(id,next)
+  "CHANNEL_PINS_UPDATE"|"MESSAGE_CREATE"|"MESSAGE_UPDATE"|"MESSAGE_DELETE"|"MESSAGE_DELETE_BULK":
+   _message(name,doc)?
   _: {}
 
 const _READY="{\"user\":{\"id\":\"99\"},\"guilds\":[{\"id\":\"1\",\"unavailable\":true}]}"
@@ -717,10 +732,10 @@ test "unknown events are inert and invalid guild snapshots cannot erase an index
  c=cache()
  c.apply("GUILD_CREATE",_GUILD)?
  c.apply("FUTURE_EVENT","{}")?
- _=c.apply("GUILD_CREATE","{\"id\":\"1\",\"channels\":[{\"id\":\"x\"}]}") !badevent:
-  assert(c.channel("10")!=none&&c.guild("1")!=none)
-  return
- assert(false)
+ for bad in ["{\"id\":\"1\",\"channels\":[{\"id\":\"x\"}]}","{\"id\":\"1\",\"channels\":[],\"\\u0063hannels\":[]}","{\"id\":\"1\",\"members\":[],\"members\":[]}"]:
+  _=c.apply("GUILD_CREATE",bad) !badevent: continue
+  assert(false)
+ assert(c.channel("10")!=none&&c.guild("1")!=none)
 
 test "local emoji and presence edits preserve siblings and tolerate missing removals":
  c=cache()
@@ -873,7 +888,7 @@ test "partial thread members, scoped sync, archived threads and another guild":
  assert(c.channel("21")==none)
 
 test "malformed and cross-guild inputs cannot evict current thread state":
- c=cache()
+ c=cache(1)
  c.apply("READY",_READY)?
  c.apply("GUILD_CREATE",_GUILD)?
  for invalid in ["{\"guild_id\":\"1\",\"threads\":false}","{\"guild_id\":\"1\",\"threads\":[{}]}","{\"guild_id\":\"1\",\"threads\":[],\"members\":[{}]}","{\"guild_id\":\"2\",\"threads\":[{\"id\":\"11\",\"type\":11,\"parent_id\":\"20\"}]}","{\"guild_id\":\"1\",\"channel_ids\":[\"20\"],\"threads\":[{\"id\":\"11\",\"type\":11,\"parent_id\":\"10\"}]}"]:
@@ -881,7 +896,12 @@ test "malformed and cross-guild inputs cannot evict current thread state":
   assert(false)
  assert(c.channel("11")!=none&&c.permissions("7","11")?==3072)
  c.apply("GUILD_CREATE","{\"id\":\"2\",\"channels\":[{\"id\":\"20\",\"type\":15}]}")?
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"10\",\"id\":\"44\"}")?
  for pair in [
+  ("MESSAGE_DELETE","{\"channel_id\":\"10\",\"id\":\"44\",\"guild_id\":\"2\"}"),
+  ("MESSAGE_DELETE_BULK","{\"channel_id\":\"10\",\"ids\":[\"44\"],\"guild_id\":\"2\"}"),
+  ("MESSAGE_UPDATE","{\"channel_id\":\"10\",\"id\":\"44\",\"guild_id\":\"1\",\"guild_id\":\"2\"}"),
+  ("CHANNEL_PINS_UPDATE","{\"channel_id\":\"10\",\"last_pin_timestamp\":null,\"guild_id\":\"2\"}"),
   ("CHANNEL_DELETE","{\"id\":\"10\",\"guild_id\":\"2\"}"),
   ("THREAD_DELETE","{\"id\":\"11\",\"guild_id\":\"2\"}"),
   ("THREAD_CREATE","{\"id\":\"12\",\"guild_id\":\"1\",\"type\":11,\"parent_id\":\"20\",\"newly_created\":true}"),
@@ -893,6 +913,7 @@ test "malformed and cross-guild inputs cannot evict current thread state":
   c.apply(event,doc) !badevent: continue
   assert(false)
  assert(c.channel("10")!=none&&c.channel("11")!=none&&c.channel("12")==none)
+ assert(c.message("10","44")!=none&&json.obj_get(c.channel("10")?,"last_pin_timestamp")==none)
  assert(json.obj_get(c.channel("20")?,"last_message_id")==none)
  assert(c.thread_member("11","8")==none&&json.obj_get(c.channel("11")?,"member_count")==none)
  assert(wire.user(c.member("1","7")?)=="7")
@@ -903,12 +924,15 @@ test "private channels are independent of guilds and message-only entries cannot
  c.apply("GUILD_CREATE",_GUILD)?
  c.apply("MESSAGE_CREATE","{\"channel_id\":\"55\",\"id\":\"44\"}")?
  c.apply("MESSAGE_CREATE","{\"channel_id\":\"66\",\"guild_id\":\"1\",\"id\":\"45\"}")?
- assert(c.channel("55")!=none&&c.channel("66")==none)
+ c.apply("MESSAGE_CREATE","{\"channel_id\":\"77\",\"id\":\"46\"}")?
+ c.apply("MESSAGE_UPDATE","{\"channel_id\":\"77\",\"guild_id\":\"2\",\"id\":\"47\"}")?
+ c.apply("MESSAGE_UPDATE","{\"channel_id\":\"77\",\"guild_id\":\"1\",\"id\":\"46\"}")?
+ assert(c.channel("55")!=none&&c.channel("66")==none&&c.message("77","46")!=none)
  missing_channel=false
  _=c.permissions("7","66") catch {missing: missing_channel=true}?
  assert(missing_channel)
  c.apply("GUILD_DELETE","{\"id\":\"1\"}")?
- assert(c.message("55","44")!=none&&c.message("66","45")==none)
+ assert(c.message("55","44")!=none&&c.message("66","45")==none&&c.message("77","46")==none)
  c.apply("CHANNEL_DELETE","{\"id\":\"55\"}")?
  assert(c.message("55","44")==none)
 

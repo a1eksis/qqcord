@@ -36,7 +36,8 @@ pkg read<T>(raw str) ?T uses alloc:
  escaped Buf
  while pair=it.next():
   attr,value=pair
-  key=name(attr,&escaped)?
+  // An escaped identifier needs at least one six-byte Unicode escape.
+  key=if attr.len<6: attr else: name(attr,&escaped)?
   for f in T.fields:
    if key==(if f.name=="kind": "type" else: f.name):
     if f.get(out)!="": return none
@@ -116,6 +117,8 @@ pkg localized(value,translations str,hi uint,identifier bool=false,names ?*Optio
 
 struct _Choice: name,name_localizations,value str
 
+pkg number_choice(value f64) bool: -9007199254740992.0<=value<=9007199254740992.0
+
 // Option types 3, 4 and 10 accept choices. A standalone autocomplete result can use any of them.
 pkg choice_size(raw str,option_type uint) ?uint uses alloc:
  it=json.arr_iter(raw)
@@ -139,7 +142,7 @@ pkg choice_size(raw str,option_type uint) ?uint uses alloc:
     if !(option_type in 0,10): return none
     parser=json.parser(value)
     n=parser.parse_f64()?
-    if !(-9007199254740992.0<=n<=9007199254740992.0): return none
+    if !number_choice(n): return none
    size+=value.len
   count++
  if it.ok(): size else: none

@@ -5,6 +5,7 @@ import std/str
 import std/time
 import snowflake
 import _wire as wire
+import _fields as fields
 
 const CREATE_INSTANT_INVITE=1<<0
 const KICK_MEMBERS=1<<1
@@ -62,9 +63,19 @@ const ALL=(1<<53)-1-(1<<47)
 
 has(mask,required uint) bool: (mask&required)==required
 
-_roles(member str) owned_set.OwnedStrSet!badpermissions uses alloc:
+struct _Guild: id,owner_id,roles str
+struct _Member: guild_id,user,roles,communication_disabled_until str
+struct _Channel: guild_id,permission_overwrites str
+
+_context(guild,member str) (str,_Guild,_Member)!badpermissions uses alloc:
+ g=fields.read<_Guild>(guild) else badpermissions
+ m=fields.read<_Member>(member) else badpermissions
+ gid=wire.id(g.id) else badpermissions
+ m.guild_id==""||wire.id(m.guild_id)==gid else badpermissions
+ (gid,g,m)
+
+_roles(arr str) owned_set.OwnedStrSet!badpermissions uses alloc:
  ids=owned_set.new()
- arr=json.obj_get(member,"roles") else badpermissions
  it=json.arr_iter(arr)
  while entry=it.next():
   rid=wire.id(entry) else badpermissions
@@ -84,10 +95,7 @@ _base(roles,guild_id str,ids const *owned_set.OwnedStrSet) uint!badpermissions:
  it.ok()&&everyone else badpermissions
  mask
 
-_overwrite(mask uint,channel,guild_id,user_id str,ids const *owned_set.OwnedStrSet) uint!badpermissions:
- if channel=="": return mask
- if g=json.obj_get(channel,"guild_id"): wire.id(g)==guild_id else badpermissions
- data=json.obj_get(channel,"permission_overwrites") else badpermissions
+_overwrite(mask uint,data,guild_id,user_id str,ids const *owned_set.OwnedStrSet) uint!badpermissions:
  // Role overwrites are combined before they are applied. A role allow wins a sibling deny.
  allow uint[3]
  deny uint[3]
@@ -112,18 +120,21 @@ _overwrite(mask uint,channel,guild_id,user_id str,ids const *owned_set.OwnedStrS
 /// Compute explicit permissions from Discord guild, member and optional parent channel JSON.
 /// Threads use the parent overwrites and require SEND_MESSAGES_IN_THREADS for posting.
 resolve(guild,member str,channel str="",user_id str="",now_ms ?uint=none) uint!badpermissions uses alloc io:
- gid=wire.field(guild) else badpermissions
- uid=wire.user(member)??user_id
+ gid,g,m=_context(guild,member)?
+ uid=if m.user=="": user_id else: wire.field(m.user)??""
  snowflake.valid(uid)&&(user_id==""||uid==user_id) else badpermissions
- owner=wire.field(guild,"owner_id") else badpermissions
+ c=_Channel{}
+ if channel!="":
+  c=fields.read<_Channel>(channel) else badpermissions
+  c.guild_id==""||wire.id(c.guild_id)==gid else badpermissions
+ owner=wire.id(g.owner_id) else badpermissions
  if uid==owner: return ALL
- ids=_roles(member)?
- roles=json.obj_get(guild,"roles") else badpermissions
- mask=_base(roles,gid,&ids)?
+ ids=_roles(m.roles)?
+ mask=_base(g.roles,gid,&ids)?
  if has(mask,ADMINISTRATOR): return ALL
- mask=_overwrite(mask,channel,gid,uid,&ids)?
- timeout=json.obj_get(member,"communication_disabled_until")??"null"
- if timeout!="null":
+ if channel!="": mask=_overwrite(mask,c.permission_overwrites,gid,uid,&ids)?
+ timeout=m.communication_disabled_until
+ if timeout!=""&&timeout!="null":
   stamp=wire.unquote(timeout) else badpermissions
   date=time.parse_rfc3339(stamp) !_: fail badpermissions
   expires=date.to_unix_ms() !_: fail badpermissions
@@ -133,13 +144,12 @@ resolve(guild,member str,channel str="",user_id str="",now_ms ?uint=none) uint!b
 
 /// Highest colored role, with the older (lower) ID winning an equal-position tie.
 color(guild,member str) uint!badpermissions uses alloc:
- gid=wire.field(guild) else badpermissions
- ids=_roles(member)?
- roles=json.obj_get(guild,"roles") else badpermissions
+ gid,g,m=_context(guild,member)?
+ ids=_roles(m.roles)?
  best=0
  position=0
  lowest=0
- it=json.arr_iter(roles)
+ it=json.arr_iter(g.roles)
  while role=it.next():
   rid=wire.field(role) else badpermissions
   if rid!=gid&&!ids.has(rid): continue
@@ -178,6 +188,12 @@ test "display color considers only assigned roles and primary color":
 test "malformed and mismatched permission contexts fail closed":
  for channel in ["{}","{\"permission_overwrites\":[{}]}","{\"guild_id\":\"2\",\"permission_overwrites\":[]}"]:
   _=resolve(_GUILD,_MEMBER,channel) !badpermissions: continue
+  assert(false)
+ for uid in ["20","38"]:
+  _=resolve(_GUILD,"{\"roles\":[\"4\"]}","{\"guild_id\":\"2\"}",uid) !badpermissions: continue
+  assert(false)
+ for member in ["{\"guild_id\":\"2\",\"roles\":[]}","{\"user\":{},\"roles\":[]}"]:
+  _=resolve(_GUILD,member,user_id="20") !badpermissions: continue
   assert(false)
  _=resolve(_GUILD,_MEMBER,user_id="20") !badpermissions: return
  assert(false)

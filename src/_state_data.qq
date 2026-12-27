@@ -26,11 +26,21 @@ pkg snapshot(doc str) Snapshot!badevent uses alloc:
   raw,value=pair
   name=fields.name(raw,&key) else badevent
   match name:
-   "channels": result.channels=value
-   "threads": result.threads=value
-   "members": result.members=value
-   "presences": result.presences=value
-   "voice_states": result.voices=value
+   "channels":
+    result.channels=="" else badevent
+    result.channels=value
+   "threads":
+    result.threads=="" else badevent
+    result.threads=value
+   "members":
+    result.members=="" else badevent
+    result.members=value
+   "presences":
+    result.presences=="" else badevent
+    result.presences=value
+   "voice_states":
+    result.voices=="" else badevent
+    result.voices=value
    _:
     if name=="id":
      result.id=="" else badevent
@@ -139,12 +149,16 @@ pkg edit(raw,section,id,value str) Buf!badevent uses alloc:
  if !found&&value!="": out.add_raw(value)
  field(raw,section,out.finish())?
 
-pkg set(map *OwnedStrMap<Buf>,key,value str)!badevent uses alloc:
- if old=map.get_ref(key):
-  if old.as_str()==value: return
-  updated=merge(old.as_str(),value)?
-  map.set(key,updated)
- else: map.set(key,str.buf_from(value))
+// Every stored row is a nonempty JSON object. The empty slot marks a new ID.
+pkg set(map *OwnedStrMap<Buf>,key,value str) bool!badevent uses alloc:
+ row=map.get_or_put(key,str.buf_new())
+ if row.len==0:
+  row.push(value)
+  return true
+ if row.as_str()!=value:
+  next=merge(row.as_str(),value)?
+  map.set(key,next)
+ false
 
 pkg load(map *OwnedStrMap<Buf>,arr str,voice bool=false)!badevent uses alloc:
  if arr=="": return

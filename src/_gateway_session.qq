@@ -1,6 +1,7 @@
 /// Discord v10 Gateway session and per-connection heartbeat state.
 
 import _gateway_codec as codec
+import _fields as fields
 import _gateway_send as commands
 import intents
 import snowflake
@@ -87,9 +88,14 @@ pkg Session.login(token str,cfg Config) Buf!LoginError uses alloc io:
   d.add_raw("presence",cfg.presence)
  codec.wrap(2,d.finish())?
 
+struct _Ready: session_id,resume_gateway_url str
+
 pkg Session.ready(data str)!badgateway uses alloc:
- sid=json.obj_get_str(data,"session_id") else badgateway
- url=json.obj_get_str(data,"resume_gateway_url") else badgateway
+ event=fields.read<_Ready>(data) else badgateway
+ name Buf
+ endpoint Buf
+ sid=fields.string(event.session_id,&name) else badgateway
+ url=fields.string(event.resume_gateway_url,&endpoint) else badgateway
  h=host(url)?
  0<sid.len<=256 else badgateway
  id.clear()
@@ -222,7 +228,7 @@ test "READY updates Resume material, sequence zero is distinct from null":
 
 test "only verified READY events can replace Resume state":
  s Session
- for data in ["{}","{\"session_id\":\"ok\"}","{\"session_id\":\"\",\"resume_gateway_url\":\"wss://gateway.discord.gg\"}","{\"session_id\":\"ok\",\"resume_gateway_url\":\"wss://example.org\"}"]:
+ for data in ["{}","{\"session_id\":\"ok\"}","{\"session_id\":\"old\",\"session_id\":\"new\",\"resume_gateway_url\":\"wss://gateway.discord.gg\"}","{\"session_id\":\"\",\"resume_gateway_url\":\"wss://gateway.discord.gg\"}","{\"session_id\":\"ok\",\"resume_gateway_url\":\"wss://example.org\"}"]:
   rejected=false
   s.ready(data) !badgateway: rejected=true
   assert(rejected&&s.id.len==0&&s.resume_host.len==0)

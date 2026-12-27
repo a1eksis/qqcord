@@ -3,6 +3,7 @@ import src/app
 import src/commands
 import src/components
 import src/interactions
+import src/messages
 import std/str
 
 _ping() Buf!badcomponent|badcallback uses alloc:
@@ -18,9 +19,9 @@ handle(x interactions.Interaction) Buf uses alloc:
    if option=x.option("text"):
     if text=option.text(): return interactions.reply(text,ephemeral=true)
  if x.kind==interactions.COMPONENT&&x.custom_id=="qqcord.confirm":
-  return interactions.callback(interactions.UPDATE,"{\"content\":\"Button received.\",\"components\":[]}") !_: interactions.update("Button received.")
- if x.kind==interactions.AUTOCOMPLETE:
-  return interactions.autocomplete() !_: str.buf_new()
+  msg=messages.draft("Button received.")
+  msg.add_raw("components","[]")
+  return interactions.callback(interactions.UPDATE,msg.finish()) !_: interactions.update("Button received.")
  interactions.reply("Unknown command or missing input.",ephemeral=true)
 
 _definitions() (Buf,Buf)!badcommand uses alloc:
@@ -40,6 +41,10 @@ test "example commands produce private replies that do not ping anyone":
  assert(str.contains(reply,"qqcord.confirm")&&str.contains(reply,"\"flags\":64"))
  echo=interactions.parse("{\"type\":2,\"id\":\"1\",\"application_id\":\"2\",\"token\":\"t\",\"data\":{\"name\":\"echo\",\"options\":[{\"type\":3,\"name\":\"text\",\"value\":\"@everyone\"}]}}")?
  assert(handle(echo)==interactions.reply("@everyone",true))
+ click=interactions.parse("{\"type\":3,\"id\":\"1\",\"application_id\":\"2\",\"token\":\"t\",\"data\":{\"component_type\":2,\"custom_id\":\"qqcord.confirm\"}}")?
+ ack=handle(click)
+ assert(interactions.valid_response(interactions.COMPONENT,ack))
+ assert(str.contains(ack,"\"components\":[]")&&str.contains(ack,messages.NO_MENTIONS))
 
 test "registration payloads match the handler and the content limit":
  ping,echo=_definitions()?
