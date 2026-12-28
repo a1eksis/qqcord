@@ -42,6 +42,8 @@ test "page through messages":
 
 `discord.body` omits optional fields set to `none`. It preserves empty strings, empty lists, `false` and zero. To explicitly clear a nullable field, give a nested optional an absent inner value. Use `type_` for `type`, `uses_` for `uses` and `errors_` for `_errors` in a field validation response. All other names keep their spelling.
 
+Plain enum values serialize as their variant names. Use integers for Discord’s numeric codes. Enums with a payload or a custom `close()` are rejected at compile time.
+
 ```qq
 import qqcord/lib as discord
 
