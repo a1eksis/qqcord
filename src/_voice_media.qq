@@ -6,6 +6,7 @@ import std/map
 import std/net
 import std/str
 import std/ws
+import _fields as fields
 import _voice_join: envelope,field,id,number
 import _voice_rtp as rtp
 
@@ -145,12 +146,16 @@ Stream<M>._bind(member,source uint) uses alloc:
  _sources.set(member,source)
  _users.set(source,member)
 
+_member_id(value ?str) uint!badvoice uses alloc:
+ scratch Buf
+ text=fields.string(value??"",&scratch) else badvoice
+ id(text)?
+
 Stream<M>._members(d str)!Error:
  ids=json.obj_get(d,"user_ids") else badvoice
  it=json.arr_iter(ids)
  while value=it.next():
-  value.len>2&&value[0]=='"'&&value[value.len-1]=='"' else badvoice
-  member=id(value[1..value.len-1])?
+  member=_member_id(value)?
   if member!=user: media.recognize(member,true) else dave
  it.ok() else badvoice
 
@@ -174,13 +179,13 @@ pkg Stream<M>.text<S>(socket *S,op uint,d str,now uint) ?Event!Error:
   5:
    source=number(d,"ssrc")?
    mask=number(d,"speaking")?
-   member=id(field(d,"user_id")?)?
+   member=_member_id(json.obj_get(d,"user_id"))?
    0<source<=0xffff_ffff else badvoice
    _bind(member,source)
    return Event.speaking(Speaker{member,source,mask})
   11: _members(d)?
   13:
-   member=id(field(d,"user_id")?)?
+   member=_member_id(json.obj_get(d,"user_id"))?
    _bind(member,0)
    media.recognize(member,false) else dave
   21:

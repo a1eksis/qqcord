@@ -75,3 +75,7 @@ The [macOS installer](https://github.com/qq-core/qq/issues/49) and [native test 
 ## 15. Indexed PNGs
 
 The [CDN decoder](cdn.md) now uses `std/png.decode_limited` for all supported images, including Discord’s indexed default avatars. The [palette fixtures](../tests/png_test.qq) check odd widths, all five row filters, split image data, transparency and invalid indices at 1, 2, 4 and 8 bits per pixel.
+
+## 16. Borrowed owned temporaries
+
+[QQ issue 52](https://github.com/qq-core/qq/issues/52) tracks a `Buf` leak when a fallible owned result is borrowed as `str` inside another call. Voice event parsing keeps the decoded user ID in a named local until conversion finishes. Check this workaround with the next QQ SDK before simplifying it. Apple's `leaks --atExit` reports zero leaked bytes for the voice test driver with this change.
