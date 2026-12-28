@@ -16,15 +16,21 @@ The core and driver have no QQ dependencies, so neither needs an empty `qq.lock`
 | Compare complete backends | `qq d src tests examples` |
 | Verify documentation in an external project | `qq run -t native tools/check.qq -- consumer` |
 | Verify a Git revision | `qq run -t native tools/check.qq -- consumer github.com/a1eksis/qqcord@REV` |
-| Measure native QQ function entries | `qq run -t native tools/check.qq -- coverage` |
+| Check [native coverage](#native-coverage) | `qq run -t native tools/check.qq -- coverage` |
 | Verify routes, enums, events, command names and DiscordGo mappings | `qq run -t native tools/check.qq -- parity` |
 | Regenerate the pinned bindings, tests and Unicode tables | `qq run -t native tools/check.qq -- generate` |
 | Benchmark local replay | [Performance](performance.md) |
 | Verify UDP and DAVE | [Voice](voice.md#check-locally) |
 
-The tools and tests are written in QQ. The runner uses Git for the pinned repositories and the QQ SDK for HTTPS downloads, hashing, generation, installation and the test suite. For repeated lookups, build it once with `qq build -t native -o build/check tools/check.qq` after creating `build/`. Run `build/check help` for the command list. The [coverage probe](../tools/coverage.qq) inserts a short marker at each function entry in a temporary project and captures the markers during native tests.
+The tools and tests are written in QQ. The runner uses Git for the pinned repositories and the QQ SDK for HTTPS downloads, hashing, generation, installation and the test suite. For repeated lookups, build it once with `qq build -t native -o build/check tools/check.qq` after creating `build/`. Run `build/check help` for the command list.
 
 `qq test` with no arguments checks the package source. Pass `tests` and `examples` explicitly to include generated contracts and example fixtures. The live programs only run when you invoke their entry points.
+
+## Native coverage
+
+`qq run -t native tools/check.qq -- coverage` requires a hit for every named function under `src/` except `main`. One exercised specialization covers its generic declaration. The [check](../tools/coverage.qq) matches QQ’s LCOV function records to source locations from `qq s`. The [voice driver](voice.md#check-locally) has its own check.
+
+For a breakdown, run `qq test -t native --coverage --json src tests` and read `coverage.by_kind` and `coverage.uncovered`. QQ counts concrete specializations, closures and helper functions in the selected files. It also tracks where each error tag is raised, caught or propagated. A single `?` can account for several tags. These totals have a different denominator from the declaration check.
 
 ## Update an application
 

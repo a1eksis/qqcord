@@ -78,11 +78,15 @@ sample "$pid" 2 1 -file build/gateway.sample
 wait "$pid"
 ```
 
-For allocation counts, set `QQ_SRC` to a [QQ 0.8.21 source checkout](https://github.com/qq-core/qq/tree/v0.8.21/bench/qq_profile). The profiler runs a separate diagnostic build. Requested bytes include reallocations and differ from peak resident memory.
+On x86-64 or ARM64 Linux, capture a state replay with QQ’s profiler. Choose a new file for each recording. The `--allocations` build counts calls and requested bytes, including reallocations. Measure peak resident memory separately.
 
 ```sh
-python3 "$QQ_SRC/bench/qq_profile/run.py" --qq "$(command -v qq)" --allocations bench/state.qq voice 8192
+qq profile --save build/state.json bench/state.qq -- voice 2097152
+qq profile --allocations --save build/allocations.json bench/state.qq -- voice 8192
+qq profile --report build/state.json --top 20
 ```
+
+You can also read these files on macOS. `qq profile --compare before.json after.json` requires matching settings and identical program output. The replay prints timings, so inspect its reports separately.
 
 For a real bot, select only needed [intents](gateway.md), keep [message retention](state.md) bounded, and measure handler latency and queue pressure. Use [shards](sharding.md) for separate guild populations. One guild's traffic stays on its assigned shard. Schedule database work outside hot callbacks and give each REST worker its own [client fork](rest.md).
 

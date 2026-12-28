@@ -36,13 +36,11 @@ When the SDK has matching data and script lookup, compare every Unicode scalar w
 
 ## 7. Integrated profiling
 
-`qq build -t native --profile` adds symbols and frame pointers. Use a platform sampler to find hot functions, then repeat the [benchmarks](performance.md) with `--release` for timing. The SDK has no `qq profile` command yet. Compare future integrated profiles on arm64 and Linux with the same workload, output checks and peak RSS.
+[`qq profile`](performance.md#reproduce-the-cache-and-gateway-loops) captures optimized runs on x86-64 and ARM64 Linux. macOS can read and compare saved recordings. For local samples use `qq build -t native --profile` and `sample`. Repeat timings on an ordinary release build.
 
 ## 8. Line and branch coverage
 
-[The coverage probe](../tools/coverage.qq) instruments a disposable copy using native function-entry counters. The optional voice driver has its own check. Lines, branches and external library internals remain unmeasured.
-
-When built-in coverage arrives, compare inventories. Check generics, private helpers, error exits, implicit cleanup and native workers. Report functions, lines and branches separately.
+The [native coverage check](testing.md#native-coverage) reads QQ’s LCOV output and checks named source declarations. QQ separately tracks specialized functions and tagged error sites, including catches and propagation. LCOV line hits cover only lines with measured sites. Complete line and branch coverage remain unmeasured.
 
 ## 9. Nonblocking TLS and cancellation
 
@@ -74,7 +72,7 @@ Once `std/aead` exposes AES-GCM, rerun the packet vectors, both negotiated modes
 
 In QQ 0.8.21, the installed shell launcher drops `DYLD_LIBRARY_PATH` before `qq run` or `qq test` starts. The [voice tests](voice.md#check-locally) can use the compiler directly when loading a local build of libdave. Standalone bot executables work with the usual loader configuration.
 
-Track [QQ issue 49](https://github.com/qq-core/qq/issues/49). When the launcher changes, verify the installed SDK against the native driver tests and the two-client loopback before removing the extra setup.
+[QQ issue 49](https://github.com/qq-core/qq/issues/49) covers the installer fix. Using `qq test --json` can also clear the library path in the test child on macOS, even with a direct compiler. For local shared libraries use the ordinary test output or `--coverage --lcov` until [QQ issue 50](https://github.com/qq-core/qq/issues/50) is resolved.
 
 ## 15. Indexed PNGs
 
