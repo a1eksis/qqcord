@@ -41,7 +41,7 @@ _write<T>(out *Buf,value const *T)!badjson uses alloc:
     _write(out,f.ptr(value))?
    first=false
   out.push_byte('}')
- elif T.kind=="array"||T.kind=="slice":
+ elif T.kind in "array","slice":
   out.push_byte('[')
   for i..(*value).len:
    if i!=0: out.push_byte(',')
@@ -61,7 +61,7 @@ body<T>(value T) Buf!badjson uses alloc:
 _pair<T>(pairs *url.Query,name str,value const *T) uses alloc:
  if T.kind=="opt":
   if x=opt.as_ref(value): _pair(pairs,name,x)
- elif T.kind=="array"||T.kind=="slice":
+ elif T.kind in "array","slice":
   for i..(*value).len: _pair(pairs,name,&(*value)[i])
  elif T.type_id==Buf.type_id: pairs.add(name,value.as_str())
  elif T.kind=="str": pairs.add(name,*value)
