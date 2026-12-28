@@ -1,5 +1,4 @@
 /// Discord CDN images, profile fallbacks and signed attachment metadata.
-import _palette
 import _wire as wire
 import snowflake
 import std/encoding
@@ -208,7 +207,6 @@ fetch(address str,max_body uint=20*1024*1024,timeout_ms int=30000,pool ?*http_tl
 
 /// Decode an owned RGBA8 image, including Discord's indexed default avatars.
 decode_png(data str,max_pixels uint=png.DEFAULT_MAX_PIXELS) png.Image!png.PngErr uses alloc:
- if data.len>=33&&data[25]==3: return _palette.decode(data,max_pixels)?
  png.decode_limited(data,max_pixels)?
 
 /// Encode an image for a Discord image data field. The header selects the MIME type.
@@ -387,7 +385,7 @@ test "Discord image data MIME type follows the file header":
  _=data_uri("...") !badimage: return
  assert(false)
 
-test "PNG dispatch preserves truecolor and expands plain indexed avatars":
+test "PNG decoding preserves truecolor and expands indexed avatars":
  buf=str.buf_new()
  png.encode_rgba(1,1,"\x01\x02\x03\x04",&buf)?
  image=decode_png(buf,1)?

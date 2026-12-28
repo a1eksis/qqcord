@@ -76,6 +76,4 @@ In QQ 0.8.21, the installed shell launcher drops `DYLD_LIBRARY_PATH` before `qq 
 
 ## 15. Indexed PNGs
 
-The [CDN decoder](cdn.md) supports 1, 2, 4 and 8-bit indexed PNGs. The [palette adapter](../src/_palette.qq) reuses the SDK’s grayscale filters. Packed rows need a wider output image, so it decodes a blank canvas to allocate that image without a memory grant.
-
-When `std/png.decode_limited` supports indexed PNGs, run the existing fixtures against it before removing the adapter. Check odd widths, split IDAT chunks, all five row filters, palette transparency, out-of-range indices, CRC errors and the pixel limit.
+The [CDN decoder](cdn.md) now uses `std/png.decode_limited` for all supported images, including Discord’s indexed default avatars. The [palette fixtures](../tests/png_test.qq) check odd widths, all five row filters, split image data, transparency and invalid indices at 1, 2, 4 and 8 bits per pixel.

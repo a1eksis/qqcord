@@ -1,0 +1,47 @@
+import src/cdn
+import std/bytes
+import std/str
+
+_chunk(out *Buf,tag,payload str) uses alloc:
+ bytes.push_u32_be(out,payload.len)
+ out.push(tag)
+ out.push(payload)
+ bytes.push_u32_be(out,bytes.crc32(payload,bytes.crc32(tag)))
+
+test "indexed rows use byte filters, high bits first and default opaque alpha":
+ // The same 3x5 checkerboard at each depth. Row y uses filter y.
+ for item in [
+  (1,"\x78\x9c\x63\x70\x60\x5c\xc0\xb4\x80\xb9\x81\x65\x01\x00\x0c\x12\x02\xab"),
+  (2,"\x78\x9c\x63\x10\x60\x74\x61\x3a\xc3\x6c\xc3\x72\x06\x00\x08\x1a\x02\x33"),
+  (4,"\x78\x9c\x63\x60\x64\x60\x14\x60\x60\xfa\xf8\x81\x59\x80\x83\xe5\xe3\x7f\x00\x12\x72\x04\x05"),
+  (8,"\x78\x9c\x05\xc1\x01\x01\x00\x20\x00\xc3\xa0\xa3\xf6\xaf\x3c\x61\x33\x72\xd2\x95\x97\x3e\x2c\x7e\x06\x0c")
+ ]:
+  depth,z=item
+  header byte[13]
+  bytes.write_u32_be(header[..],0,3)
+  bytes.write_u32_be(header[..],4,5)
+  header[8]=depth as byte
+  header[9]=3
+  for palette in ["\x01\x02\x03","\x01\x02\x03\x04\x05\x06"]:
+   doc=str.buf_from("\x89PNG\r\n\x1a\n")
+   _chunk(&doc,"IHDR",header[..] as str)
+   _chunk(&doc,"PLTE",palette)
+   _chunk(&doc,"tRNS","\x80")
+   _chunk(&doc,"IDAT",z[..3])
+   _chunk(&doc,"IDAT",z[3..])
+   _chunk(&doc,"IEND","")
+   if palette.len==3:
+    _=cdn.decode_png(doc,15) catch {badpng: continue}?
+    assert(false)
+   image=cdn.decode_png(doc,15)?
+   assert(image.w==3&&image.h==5)
+   pixels=image.as_bytes()
+   for i..15:
+    expected=if i%2==0: "\x01\x02\x03\x80" else: "\x04\x05\x06\xff"
+    assert(pixels[i*4..i*4+4] as str==expected)
+   rejected=0
+   _=cdn.decode_png(doc,14) !badsize: rejected++
+   _=cdn.decode_png(doc.as_str()[..doc.len-1],15) !badpng: rejected++
+   doc[41]^=1
+   _=cdn.decode_png(doc,15) !crc: rejected++
+   assert(rejected==3)

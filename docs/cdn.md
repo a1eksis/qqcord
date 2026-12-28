@@ -74,4 +74,4 @@ For [image data fields](https://docs.discord.com/developers/reference#image-data
 
 Pass the original [signed attachment URL](https://docs.discord.com/developers/reference#signed-attachment-cdn-urls) to `cdn.fetch`. Keep its query private and intact. `meta=cdn.attachment(address)?` reads `meta.issued_at` and `meta.expires_at` in Unix seconds. Discord verifies the signature on retrieval. Fetch the message again for a fresh URL after expiry. For Discord embed fields use `meta.embed_url`, which borrows the original URL without its query.
 
-Run `qq test src/cdn.qq src/_palette.qq` for the offline suite.
+Run `qq test src/cdn.qq tests/png_test.qq` for the offline suite.
