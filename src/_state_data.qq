@@ -58,7 +58,7 @@ pkg snapshot(doc str) Snapshot!badevent uses alloc:
 // Borrow small patches on the stack. Larger patches use an index to bound lookup cost.
 struct _Change: key,value str
 struct _Patch:
- items _Change[8]
+ items _Change[12]
  count uint
  index OwnedStrMap<?str>
 
@@ -200,8 +200,8 @@ test "patches retain omitted values, replace nulls and preserve escaped names":
  next=merge(old,"{\"b\":null}")?
  assert(next=="{\"name\":\"ä\",\"x\\\"\":1,\"b\":null}")
 
- many=merge(next,"{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"x\\\"\":10}")?
- assert(json.obj_get(many,"i")=="9"&&json.obj_get(many,"b")=="2"&&json.obj_get(many,"x\"")=="10")
+ many=merge(next,"{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"j\":10,\"k\":11,\"l\":12,\"m\":13,\"x\\\"\":10}")?
+ assert(json.obj_get(many,"m")=="13"&&json.obj_get(many,"b")=="2"&&json.obj_get(many,"x\"")=="10")
  escaped=merge(old,"{\"b\":0,\"\\u0062\":null,\"d\":4}")?
  assert(escaped=="{\"name\":\"ä\",\"x\\\"\":1,\"b\":null,\"d\":4}")
 
