@@ -17,26 +17,26 @@ open() Relay!net uses io net:
  port=socket.local_addr()?.port
  Relay{socket,port}
 
-Relay._recv() (byte[2081],uint,net.UdpAddr)!net uses net io:
- data byte[2081]
+Relay._recv(data bytes) net.Datagram!net uses net io:
  deadline=net.deadline_after(3000)?
- packet=_socket.receive_from(data[..],deadline) !_: fail net
+ packet=_socket.receive_from(data,deadline) !_: fail net
  !packet.truncated&&packet.n>0 else net
- (data,packet.n,packet.peer)
+ packet
 
-Relay._send(data byte[2081],size uint,addr net.UdpAddr)!net uses net io:
- n=_socket.try_send_to(data[..size],addr) !_: fail net
- n==size else net
+Relay._send(data const []byte,addr net.UdpAddr)!net uses net io:
+ n=_socket.try_send_to(data,addr) !_: fail net
+ n==data.len else net
 
 Relay.discover(p *Peer)!net uses net alloc io:
- data,n,addr=_recv()?
- assert(n==74&&bytes.read_u16_be(data[..],0)==1&&bytes.read_u16_be(data[..],2)==70)
+ data byte[74]
+ packet=_recv(data[..])?
+ assert(packet.n==data.len&&bytes.read_u16_be(data[..],0)==1&&bytes.read_u16_be(data[..],2)==70)
  assert(bytes.read_u32_be(data[..],4)==p.id)
- p.addr=addr
+ p.addr=packet.peer
  bytes.write_u16_be(data[..],0,2)
  _=bytes.copy_slice(data[8..],"127.0.0.1")
  bytes.write_u16_be(data[..],72,p.addr.port)
- _send(data,74,addr)?
+ _send(data[..],p.addr)?
 
 // Check continuity across resume, then relay only the first six packets from each peer.
 Relay._rtp(src,dest *Peer,packet bytes,addr net.UdpAddr)!net|badlen|badtag uses net io:
@@ -54,20 +54,21 @@ Relay._rtp(src,dest *Peer,packet bytes,addr net.UdpAddr)!net|badlen|badtag uses 
  assert(n>3&&bytes.read_u16_be(frame[..],n-2)==0xfafa)
  if src.sent>6: return
  bytes.write_u32_be(nonce[..],0,1_000_000+src.sent)
- data byte[2081]
- _=bytes.copy_slice(data[..12],packet[..12])
+ aad byte[12]
  tag byte[16]
- aes.seal(dest.key[..] as str,nonce[..] as str,wire[..12],frame[..n] as str,data[12..end],tag[..])?
- _=bytes.copy_slice(data[end..],tag[..])
- _=bytes.copy_slice(data[end+16..],nonce[..4])
- _send(data,packet.len,dest.addr)?
+ _=bytes.copy_slice(aad[..],packet[..12])
+ aes.seal(dest.key[..] as str,nonce[..] as str,aad[..] as str,frame[..n] as str,packet[12..end],tag[..])?
+ _=bytes.copy_slice(packet[end..],tag[..])
+ _=bytes.copy_slice(packet[end+16..],nonce[..4])
+ _send(packet,dest.addr)?
 
 Relay.burst(a,b *Peer)!net|badlen|badtag uses net alloc io:
  expected=a.sent+6
+ data byte[2080]
  while a.sent+b.sent<expected*2:
-  packet,n,addr=_recv()?
-  if n==8: continue
-  assert(32<n<=2080)
-  if addr==a.addr: _rtp(a,b,packet[..n],addr)?
-  else: _rtp(b,a,packet[..n],addr)?
+  packet=_recv(data[..])?
+  if packet.n==8: continue
+  assert(packet.n>32)
+  if packet.peer==a.addr: _rtp(a,b,data[..packet.n],packet.peer)?
+  else: _rtp(b,a,data[..packet.n],packet.peer)?
  assert(a.sent==expected&&b.sent==expected)

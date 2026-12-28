@@ -5,6 +5,7 @@ import std/map
 import std/net
 import std/os
 import std/str
+import std/time
 import _ffi: borrow,input,pointer
 
 pkg extern struct DAVESessionHandle_s
@@ -115,12 +116,12 @@ Media.udp_send(packet str) bool uses net io:
  n==packet.len
 
 Media.udp_receive(out bytes,wait_ms uint) int uses net io:
- out.len>0&&wait_ms<=2147483647 else return -1
+ out.len>0&&wait_ms<=0x7fff_ffff else return -1
  packet net.Datagram
  if wait_ms==0:
   packet=_socket.try_receive(out) !wouldblock: return 0 !net: return -1
  else:
-  until=net.deadline_after(wait_ms as int) !_: return -1
+  until=time.now().add(time.from_ms(wait_ms)).ns
   packet=_socket.receive(out,until) !deadline: return 0 !net: return -1
  packet.n as int
 
@@ -285,5 +286,6 @@ test "connected loopback UDP respects input limits and read deadlines":
  req=peer.receive_from(out[..],net.deadline_after(1000)?)?
  assert(!req.truncated&&req.n==4&&out[..] as str=="ping")
  assert(peer.try_send_to("extra",req.peer)?==5&&m.udp_receive(out[..],1000)==4&&out[..] as str=="extr")
- assert(peer.try_send_to("pong",req.peer)?==4&&m.udp_receive(out[..],1000)==4)
- assert(out[..] as str=="pong")
+ assert(peer.try_send_to("pong",req.peer)?==4)
+ assert((m._socket.poll_events(net.POLL_IN,1000)?&net.POLL_IN)!=0)
+ assert(m.udp_receive(out[..],0x7fff_ffff)==4&&out[..] as str=="pong")

@@ -70,9 +70,7 @@ Once `std/aead` exposes AES-GCM, rerun the packet vectors, both negotiated modes
 
 ## 14. Native test libraries on macOS
 
-In QQ 0.8.21, the installed shell launcher drops `DYLD_LIBRARY_PATH` before `qq run` or `qq test` starts. The [voice tests](voice.md#check-locally) can use the compiler directly when loading a local build of libdave. Standalone bot executables work with the usual loader configuration.
-
-[QQ issue 49](https://github.com/qq-core/qq/issues/49) covers the installer fix. Using `qq test --json` can also clear the library path in the test child on macOS, even with a direct compiler. For local shared libraries use the ordinary test output or `--coverage --lcov` until [QQ issue 50](https://github.com/qq-core/qq/issues/50) is resolved.
+The [macOS installer](https://github.com/qq-core/qq/issues/49) and [native test runner](https://github.com/qq-core/qq/issues/50#issuecomment-8145653043) preserve `DYLD_LIBRARY_PATH`. The [voice tests](voice.md#check-locally) can load a local libdave build with ordinary output, `--json` or `--coverage --lcov`.
 
 ## 15. Indexed PNGs
 
