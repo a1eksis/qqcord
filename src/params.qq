@@ -44,10 +44,11 @@ _write<T>(out *Buf,value const *T)!badjson uses alloc:
  elif T.is_int||T.kind=="bool"||T.is_plain_enum: serde.to_json(value,out)
  else: comptime_error("Unsupported Discord JSON field")
 
-/// Optional fields set to none are omitted. Use ? ?T for a separately nullable field.
+/// Omit absent fields and use ? ?T for explicit null. Pass &value to borrow owned fields.
 body<T>(value T) Buf!badjson uses alloc:
  out=str.buf_with_cap(128)
- _write(&out,&value)?
+ if T.is_pointer: _write(&out,value)?
+ else: _write(&out,&value)?
  out
 
 _pair<T>(pairs *url.Query,name str,value const *T) uses alloc:
@@ -62,13 +63,17 @@ _pair<T>(pairs *url.Query,name str,value const *T) uses alloc:
  elif T.kind=="bool": pairs.add_bool(name,*value)
  else: comptime_error("Discord query parameters must be text, integers or booleans")
 
-/// Encode optional query parameters. Arrays and slices repeat the same key.
-query<T>(params T) Buf uses alloc:
+_query<T>(params const *T) Buf uses alloc:
  if T.kind!="struct"||T.type_id==Buf.type_id: comptime_error("Pass a QQ record to query")
  out=str.buf_new()
  pairs=url.query(&out)
- for f in T.fields: _pair(&pairs,_key(f.name),f.ptr(&params))
+ for f in T.fields: _pair(&pairs,_key(f.name),f.ptr(params))
  out
+
+/// Repeat array and slice keys and omit nulls. Pass &params to borrow owned fields.
+query<T>(params T) Buf uses alloc:
+ if T.is_pointer: _query(params)
+ else: _query(&params)
 
 // An explicit JSON null sets the outer layer of a nested optional.
 _present<T>(raw str,slot const *?T) ?T!serde.SerdeErr uses alloc:
@@ -179,8 +184,12 @@ struct _Authors: author_id Buf[2],before ?Buf
 test "nullable records and arrays keep owned text and nested wire names":
  for raw in ["{}","{\"change\":null}","{\"change\":{\"type\":1,\"user\":{\"id\":\"7\",\"username\":\"☂\"},\"nick\":null},\"uses\":0}"]:
   assert(body(project<_Patch>(raw)?)?==raw)
- assert(body(project<_Authors>("{\"author_id\":[\"1\",\"2\"]}")?)?=="{\"author_id\":[\"1\",\"2\"]}")
- assert(query(_Authors{[str.buf_from("1"),str.buf_from("2")],str.buf_from("3")})=="author_id=1&author_id=2&before=3")
+ raw="{\"author_id\":[\"1\",\"2\"]}"
+ authors=project<_Authors>(raw)?
+ assert(body(&authors)?==raw)
+ assert(query(&authors)=="author_id=1&author_id=2")
+ authors.before=str.buf_from("3")
+ assert(query(authors)=="author_id=1&author_id=2&before=3")
 
 struct _Cursor: after ? ?Buf
 

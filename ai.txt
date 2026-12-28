@@ -62,6 +62,7 @@ Copy [examples/app.qq](https://raw.githubusercontent.com/a1eksis/qqcord/v0.3.2/e
 - Use one REST client per worker. `client.fork()` shares rate limits and gives the worker its own pool. Check the HTTP status with `rest.check(&resp)?` or `rest.decode<T>(&resp)?`.
 - A projected `str` borrows unescaped JSON. Keep the response or event alive. Use `Buf` to own text or decode escapes. Passing the response to `rest.expect` consumes it.
 - Pass decimal string IDs and decoded path segments. A route borrows its arguments. Log `r.pattern` when a path contains tokens.
+- Use `discord.body(&edit)?` or `discord.query(&filters)` to reuse a record that owns buffers.
 - Use `type_`, `uses_` and `errors_` for the wire keys `type`, `uses` and `_errors`. Optional `none` omits a field. In a JSON body, a present `? ?T` with an absent inner value writes `null`. A query skips both.
 - `messages.draft` suppresses mentions by default. Add fields before `finish()`. Pass files to `client.request`. Raw JSON uses the mention policy you supply.
 - Acknowledge an interaction once within three seconds. Return `ix.deferred(ephemeral=true)` for slow work. Return an empty buffer only after a separate callback. Verify the original HTTP body before parsing it.

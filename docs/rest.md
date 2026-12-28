@@ -58,7 +58,9 @@ test "clear a nickname without touching mute":
  assert(patch.nick!=none&&patch.nick?==none&&patch.mute==none)
 ```
 
-Pass the buffers as `client.request(route,body,query=query)?`, or supply only the argument you need. Text fields accept `str` and `Buf`, even in a nullable record. With `? ?Buf`, an explicit null writes `null` in a JSON body and omits the key in a query. Arrays and slices can contain borrowed or owned text. For a `Vec<Buf>`, pass `items[..]` to a `const []Buf` field to keep ownership of the buffers. For the default mention policy, use `messages.draft` below.
+Pass `&edit` to `discord.body` or `discord.query` to keep using a record that owns buffers. Passing the record by value moves those buffers. Both functions return a new buffer. Send either or both with `client.request(route,body,query=query)?`.
+
+Text fields accept `str` and `Buf`, even in a nullable record. With `? ?Buf`, an explicit null writes `null` in a JSON body and omits the key in a query. Arrays and slices can contain borrowed or owned text. For a `Vec<Buf>`, pass `items[..]` to a `const []Buf` field to keep ownership of the buffers. For the default mention policy, use `messages.draft` below.
 
 ## Write messages
 
