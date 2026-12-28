@@ -14,25 +14,32 @@ _key(name str) str:
   "errors_": "_errors"
   _: name
 
+_text<T>(value const *T) str!badjson:
+ s=if T.kind=="str": *value else: value.as_str()
+ str.is_utf8(s) else badjson
+ s
+
 _write<T>(out *Buf,value const *T)!badjson uses alloc:
  if T.kind=="opt":
   if x=opt.as_ref(value): _write(out,x)?
   else: out.push("null")
  elif T.type_id==Buf.type_id||T.kind=="str":
-  s=if T.kind=="str": *value else: value.as_str()
-  str.is_utf8(s) else badjson
-  json.push_str(out,s)
+  json.push_str(out,_text(value)?)
  elif T.kind=="struct":
   out.push_byte('{')
   first=true
   for f in T.fields:
    if f.type.kind=="opt":
     if *f.ptr(value)==none: continue
-   if !first: out.push_byte(',')
+   key=_key(f.name)
+   if f.type.kind=="str"||f.type.type_id==Buf.type_id:
+    json.push_kv_str(out,first,key,_text(f.ptr(value))?)
+   else:
+    if !first: out.push_byte(',')
+    json.push_str(out,key)
+    out.push_byte(':')
+    _write(out,f.ptr(value))?
    first=false
-   json.push_str(out,_key(f.name))
-   out.push_byte(':')
-   _write(out,f.ptr(value))?
   out.push_byte('}')
  elif T.kind=="array"||T.kind=="slice":
   out.push_byte('[')
@@ -182,7 +189,7 @@ struct _Patch: change ? ?_Change,uses_ ?uint
 struct _Authors: author_id Buf[2],before ?Buf
 
 test "nullable records and arrays keep owned text and nested wire names":
- for raw in ["{}","{\"change\":null}","{\"change\":{\"type\":1,\"user\":{\"id\":\"7\",\"username\":\"☂\"},\"nick\":null},\"uses\":0}"]:
+ for raw in ["{}","{\"change\":null}","{\"change\":{\"type\":1,\"user\":{\"id\":\"7\",\"username\":\"A\\\"B\\\\C\\n☂\"},\"nick\":null},\"uses\":0}"]:
   assert(body(project<_Patch>(raw)?)?==raw)
  raw="{\"author_id\":[\"1\",\"2\"]}"
  authors=project<_Authors>(raw)?
