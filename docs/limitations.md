@@ -75,3 +75,9 @@ Once `std/aead` exposes AES-GCM, rerun the packet vectors, both negotiated modes
 In QQ 0.8.21, the installed shell launcher drops `DYLD_LIBRARY_PATH` before `qq run` or `qq test` starts. The [voice tests](voice.md#check-locally) can use the compiler directly when loading a local build of libdave. Standalone bot executables work with the usual loader configuration.
 
 Track [QQ issue 49](https://github.com/qq-core/qq/issues/49). When the launcher changes, verify the installed SDK against the native driver tests and the two-client loopback before removing the extra setup.
+
+## 15. Indexed PNGs
+
+The [CDN decoder](cdn.md) supports 1, 2, 4 and 8-bit indexed PNGs. The [palette adapter](../src/_palette.qq) reuses the SDK’s grayscale filters. Packed rows need a wider output image, so it decodes a blank canvas to allocate that image without a memory grant.
+
+When `std/png.decode_limited` supports indexed PNGs, run the existing fixtures against it before removing the adapter. Check odd widths, split IDAT chunks, all five row filters, palette transparency, out-of-range indices, CRC errors and the pixel limit.

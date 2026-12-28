@@ -95,26 +95,30 @@ pkg decode(data str,max_pixels uint) png.Image!png.PngErr uses alloc:
  _chunk(&gray,"IEND","")
  img=png.decode_limited(gray,max_pixels)?
  gray.close()
- if depth!=8:
-  actual=_canvas(w,h)?
-  indices=actual.as_bytes()
-  samples=img.as_bytes()
-  mask=(1<<depth)-1
-  for y..h:
-   for x..w:
-    bit=x*depth
-    value=samples[4*(y*stride+bit/8)] as uint
-    indices[4*(y*w+x)]=((value>>(8-depth-bit%8))&mask) as byte
-  img.close()
-  img=actual
- pixels=img.as_bytes()
- for i..w*h:
-  p=4*i
-  index=pixels[p] as uint
-  index<rgb.len/3 else badpng
-  for c..3: pixels[p+c]=rgb[index*3+c]
-  pixels[p+3]=if index<alpha.len: alpha[index] else: 255
- img
+ colors=rgb.len/3
+ rgba word[256]
+ for i..colors:
+  opacity=if i<alpha.len: alpha[i] as uint else: 255
+  rgba[i]=((bytes.read_u24_be(rgb,3*i)<<8)|opacity) as word
+ if depth==8:
+  pixels=img.as_bytes()
+  for i..w*h:
+   index=pixels[4*i] as uint
+   index<colors else badpng
+   bytes.write_u32_be(pixels,4*i,rgba[index])
+  return img
+ out=_canvas(w,h)?
+ pixels=out.as_bytes()
+ samples=img.as_bytes()
+ mask=(1<<depth)-1
+ for y..h:
+  for x..w:
+   bit=x*depth
+   value=samples[4*(y*stride+bit/8)] as uint
+   index=(value>>(8-depth-bit%8))&mask
+   index<colors else badpng
+   bytes.write_u32_be(pixels,4*(y*w+x),rgba[index])
+ out
 
 test "indexed rows use byte filters, high bits first and default opaque alpha":
  // The same 3x5 checkerboard at each depth. Row y uses filter y.
