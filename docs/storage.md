@@ -24,6 +24,6 @@ Open the file once with `store=storage.open("bot.wal")?` and give each worker a 
 
 ## Recovery
 
-This uses qq 0.8.21's [std/kv](https://github.com/qq-core/qq/blob/v0.8.21/std/kv.qq) with a CRC-framed local write-ahead log. The defaults are 256 MiB and one million retained frames. The live index and values fit in memory. Reads and writes are synchronous. Batch checkpoints at a rate appropriate to the workload.
+This uses qq 0.8.23's [std/kv](https://github.com/qq-core/qq/blob/v0.8.23/std/kv.qq) with a CRC-framed local write-ahead log. The defaults are 256 MiB and one million retained frames. The live index and values fit in memory. Reads and writes are synchronous. Batch checkpoints at a rate appropriate to the workload.
 
 Opening a damaged log fails by default. After backing up the file, `storage.open(path,recover=true)` permits truncation from the first bad frame. Check `stats().truncated_tail_bytes`. Writes have process-crash recovery without a power-loss durability guarantee. Recovery can keep a complete prefix of a batch. For cross-key transactions or multiple writers across processes use a transactional database.

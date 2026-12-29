@@ -21,14 +21,18 @@ Gateway workers publish the number of bytes released by the handler queue. The s
 
 The [member refresh](../bench/state.qq) seeds a million members and then applies a full update to each. Changing `mute` from `false` to `true` lets the new record fit in the original buffer. The benchmark checks every member after timing. It builds batches of 1,000 events outside the timer.
 
-| QQ 0.8.21 native release | Peak RSS | Time per update |
-| --- | ---: | ---: |
-| [qqcord 0.3.1](https://github.com/a1eksis/qqcord/tree/v0.3.1) | 1,064 MB | 1,274 ns |
-| qqcord 0.3.2 | 406 MB | 1,144 ns |
+| QQ SDK | qqcord | Peak RSS | Time per update |
+| --- | --- | ---: | ---: |
+| 0.8.23 | 0.4.0 | 406 MB | 643 ns |
+| 0.8.23 | [0.3.2](https://github.com/a1eksis/qqcord/tree/v0.3.2) | 406 MB | 952 ns |
+| 0.8.21 | 0.3.2 | 406 MB | 1,144 ns |
+| 0.8.21 | [0.3.1](https://github.com/a1eksis/qqcord/tree/v0.3.1) | 1,064 MB | 1,274 ns |
 
-These are medians from six runs per build on the same Mac, alternating launch order. Use the same `bench/state.qq` in both checkouts. Peak RSS covers the whole process, including the initial load. The cache reuses the original buffer when the result fits and doing so saves at least as many bytes as it copies. Growing records still take ownership of the new buffer.
+Compare versions within each SDK. The two pairs were measured separately. Each row gives the median of six native release runs on the same Mac, alternating launch order. Use the same `bench/state.qq` in both checkouts. Peak RSS covers the whole process, including the initial load.
 
-The shorter replays varied more. Over 24 runs per build with 2,097,152 events each, median time went from 257 to 261 ns for voice updates and from 173 to 167 ns for mixed traffic. The middle half of the timings overlapped in both workloads.
+In 0.4.0 the [cache](../src/_state_data.qq) keeps up to twelve fields on the stack, up from eight. The full member update now fits without building a lookup table. On QQ 0.8.23 this cut the median time per update by 32%. Over eight shorter runs per build with 2,097,152 events each, both versions had medians near 140 ns per mixed event and 145 ns per burst event. Median voice updates went from 200 to 202 ns. The middle half of the timings overlapped in all three workloads.
+
+The memory drop in 0.3.2 came from reusing the original buffer when the result fits and doing so saves at least as many bytes as it copies. Growing records still take ownership of the new buffer.
 
 ## Updating an existing voice state
 

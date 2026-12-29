@@ -3,7 +3,7 @@
 [examples/gateway.qq](../examples/gateway.qq) answers a direct message containing `!ping` with `Pong!`. It opens outbound HTTPS and WebSocket connections. No inbound port, public endpoint or privileged intent is required.
 
 1. Create a bot in the [Developer Portal](https://discord.com/developers/applications), install it in a test guild and enable DMs between members of that guild.
-2. Build from the repository root with QQ 0.8.21.
+2. Build from the repository root with QQ 0.8.23.
 
 ```sh
 qq build -t native --release -o qqcord-gateway examples/gateway.qq

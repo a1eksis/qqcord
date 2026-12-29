@@ -12,12 +12,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install qq 0.8.21
+      - name: Install qq 0.8.23
         working-directory: ${{ runner.temp }}
         run: |
-          sdk=qq-v0.8.21-x86_64-linux
-          curl --retry 3 -fsSLo "$sdk.tar.gz" "https://github.com/qq-core/qq/releases/download/v0.8.21/$sdk.tar.gz"
-          echo "876f663389a49585647d8353e3fc54b6319f65e1f8c7183f9b7d6d9386e815ce  $sdk.tar.gz" | sha256sum -c
+          sdk=qq-v0.8.23-x86_64-linux
+          curl --retry 3 -fsSLo "$sdk.tar.gz" "https://github.com/qq-core/qq/releases/download/v0.8.23/$sdk.tar.gz"
+          echo "e8df01aef15a2e07fc24a2fc7901ef2b3727874925e2394d2a444f426b6ca622  $sdk.tar.gz" | sha256sum -c
           tar -xzf "$sdk.tar.gz"
           echo "$PWD/$sdk/bin" >> "$GITHUB_PATH"
           echo "QQ_STD=$PWD/$sdk/std" >> "$GITHUB_ENV"

@@ -1,6 +1,6 @@
 # qqcord
 
-Discord v10 bots and signed interactions. qqcord 0.3.2 was tested with qq 0.8.21.
+Discord v10 bots and signed interactions. qqcord 0.4.0 was tested with qq 0.8.23.
 
 Start with [ai.txt](ai.txt) for installation, imports, ownership and offline tests. Import `qqcord/<module>`. After `qq sync`, run `qq info --json qqcord` for signatures. In a checkout, use `qq doc --compact --all src/gateway.qq`.
 

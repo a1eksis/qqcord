@@ -18,7 +18,7 @@ import routes
 import upload
 
 const API="https://discord.com/api/v10"
-const USER_AGENT="DiscordBot (https://github.com/a1eksis/qqcord, 0.3.2)"
+const USER_AGENT="DiscordBot (https://github.com/a1eksis/qqcord, 0.4.0)"
 
 type Error=TlsDialErr|badurl|badpath|badheader|badjson|badfile|auth|ratelimited|canceled|deadline
 
@@ -347,7 +347,7 @@ struct _Projection: id str,username Buf,bot ?bool
 
 _compressed(data str) http.Resp!badhttp|limit uses alloc:
  z=gzip.compress_str(data)
- head=f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {z.len}\r\nX-RateLimit-Remaining: 3\r\n\r\n"
+ head=f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {z.len}\r\nX-RateLimit-Remaining: 3\r\nX-Trace: first\r\nX-Trace: second\r\n\r\n"
  head.push(z)
  http.parse_resp_buf(head,4096)?
 
@@ -355,6 +355,7 @@ test "gzip keeps rate metadata and supports projection onto a QQ record":
  data="{\"id\":\"18446744073709551615\",\"username\":\"\\u00e9\",\"new_field\":[{}]}"
  decoded=_decompress(_compressed(data)?,data.len)?
  assert(decoded.body()==data&&decoded.header("X-RateLimit-Remaining")=="3")
+ assert(str.contains(decoded.raw.as_str(),"\r\nX-Trace: first\r\nX-Trace: second\r\n"))
  assert(decoded.header("Content-Encoding")==none&&decoded.header("Content-Length")==none)
  user=decode<_Projection>(&decoded)?
  assert(user.id=="18446744073709551615"&&user.username.as_str()=="é"&&user.bot==none)

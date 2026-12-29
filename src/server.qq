@@ -48,17 +48,16 @@ Key._signed(signature,timestamp,body str,now uint) ?Buf uses alloc:
 
 // Signature headers are singletons even when field names differ in case.
 _headers(req const *http.Req) ?(str,str):
- raw=req.raw.as_str()
  signature ?str=none
  timestamp ?str=none
- for h in req.headers:
-  name=raw[h.name_off..h.name_off+h.name_len]
+ for i..req.headers.len:
+  name,value=req.raw_header_at(i)?
   if str.eq_ignore_ascii(name,"X-Signature-Ed25519"):
    if signature!=none: return none
-   signature=raw[h.val_off..h.val_off+h.val_len]
+   signature=value
   elif str.eq_ignore_ascii(name,"X-Signature-Timestamp"):
    if timestamp!=none: return none
-   timestamp=raw[h.val_off..h.val_off+h.val_len]
+   timestamp=value
  (signature?,timestamp?)
 
 struct _Envelope: kind,event str

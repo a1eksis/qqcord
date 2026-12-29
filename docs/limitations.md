@@ -1,6 +1,6 @@
 # QQ upgrade checklist
 
-This checkout needs a matching compiler and standard library with `std/net.UdpSocket` and `std/ws_session.Event.take_payload()`. For [QQ 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21), use [qqcord v0.3.2](https://github.com/a1eksis/qqcord/releases/tag/v0.3.2). See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
+qqcord v0.4.0 requires [QQ 0.8.23](https://github.com/qq-core/qq/releases/tag/v0.8.23). Use the compiler and standard library from the same SDK. For [QQ 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21), use [qqcord v0.3.2](https://github.com/a1eksis/qqcord/releases/tag/v0.3.2). See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
 
 ## 1. Native UDP
 
@@ -30,7 +30,7 @@ The newer [sparse writer](https://github.com/qq-core/qq/blob/ef97caab13e83a3ba74
 
 ## 6. Unicode properties
 
-QQ 0.8.21 exposes Unicode 17 categories and case mapping. [Command names](https://docs.discord.com/developers/interactions/application-commands#application-command-naming) also need Thai and Devanagari script properties. The [generated ranges](../src/_command_chars.qq) use Unicode 18.
+QQ 0.8.23 exposes Unicode 17 categories and case mapping. [Command names](https://docs.discord.com/developers/interactions/application-commands#application-command-naming) also need Thai and Devanagari script properties. The [generated ranges](../src/_command_chars.qq) use Unicode 18.
 
 When the SDK has matching data and script lookup, compare every Unicode scalar with [the pinned generator](../tools/names.qq). Include Thai and Devanagari signs, uncased letters and characters outside the BMP before retiring the table and its license notice.
 
@@ -58,7 +58,7 @@ The [reader](../src/_gateway_ws.qq) uses `std/ws_session.Event.take_payload()` t
 
 ## 12. System certificate verification on macOS
 
-**[Stdout interference](https://github.com/qq-core/qq/issues/48) resolved in 0.8.21.** The [macOS verifier](https://github.com/qq-core/qq/blob/v0.8.21/std/_tls_trust.qq) captures the output of `/usr/bin/security verify-cert`. The [reference tools](../tools/common.qq) now use the default trust settings and still check the expected SHA-256 digests.
+**[Stdout interference](https://github.com/qq-core/qq/issues/48) resolved in 0.8.21.** The [macOS verifier](https://github.com/qq-core/qq/blob/v0.8.23/std/_tls_trust.qq) captures the output of `/usr/bin/security verify-cert`. The [reference tools](../tools/common.qq) now use the default trust settings and still check the expected SHA-256 digests.
 
 An in-process binding to Apple’s [server policy](https://developer.apple.com/documentation/security/secpolicycreatessl%28_%3A_%3A%29) and [SecTrust evaluation](https://developer.apple.com/documentation/security/sectrustevaluatewitherror%28_%3A_%3A%29) could avoid launching a process. Preserve Keychain settings, hostname checks, network fetch policy and explicit CA bundles. Check timeouts, resource cleanup and clean JSON output on both success and failure.
 
@@ -76,6 +76,10 @@ The [macOS installer](https://github.com/qq-core/qq/issues/49) and [native test 
 
 The [CDN decoder](cdn.md) now uses `std/png.decode_limited` for all supported images, including Discord’s indexed default avatars. The [palette fixtures](../tests/png_test.qq) check odd widths, all five row filters, split image data, transparency and invalid indices at 1, 2, 4 and 8 bits per pixel.
 
-## 16. Borrowed owned temporaries
+## 16. Temporary buffers borrowed as strings
 
-[QQ issue 52](https://github.com/qq-core/qq/issues/52) tracks a `Buf` leak when a fallible owned result is borrowed as `str` inside another call. Voice event parsing keeps the decoded user ID in a named local until conversion finishes. Check this workaround with the next QQ SDK before simplifying it. Apple's `leaks --atExit` reports zero leaked bytes for the voice test driver with this change.
+QQ 0.8.23 passed the [original reproducer](https://github.com/qq-core/qq/issues/52) with zero leaked bytes on macOS using the native and direct ARM64 backends. The issue remains open for other ways of borrowing a temporary `Buf` as `str`. [Voice events](../src/_voice_media.qq) borrow ordinary IDs from the JSON payload and keep escaped IDs in a local buffer until conversion finishes.
+
+## 17. Repeated HTTP headers
+
+[Interaction requests](../src/server.qq) use `Req.raw_header_at` to reject duplicate signature headers. QQ 0.8.23 has no equivalent on `Resp`. When [decompressing REST responses](../src/rest.qq), qqcord reads the parsed offsets to preserve repeated headers in wire order. Switch to the response accessor when it ships and keep the repeated-header check.

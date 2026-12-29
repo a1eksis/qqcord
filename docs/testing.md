@@ -1,6 +1,6 @@
 # Verification
 
-From a clean checkout with [qq 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21) and Git on PATH, run
+From a clean checkout with [qq 0.8.23](https://github.com/qq-core/qq/releases/tag/v0.8.23) and Git on PATH, run
 
 ```sh
 qq run -t native tools/check.qq
