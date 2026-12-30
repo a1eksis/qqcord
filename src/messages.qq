@@ -95,9 +95,10 @@ embed(title str="",description str="",color ?uint=none,fields ?const []str=none)
  if list.len>0: result.add_raw("fields",list)
  result
 
-_size(item,key str,cap uint,required bool=false) uint!badembed uses alloc:
- if !required&&json.obj_get(item,key)==none: return 0
- value=json.obj_get_str(item,key) else badembed
+_size(raw str,cap uint,required bool=false) uint!badembed uses alloc:
+ if !required&&raw=="": return 0
+ escaped Buf
+ value=limits.string(raw,&escaped) else badembed
  n=limits.length(str.trim(value),cap) else badembed
  !required||n>0 else badembed
  n
@@ -107,15 +108,17 @@ embeds(items const []str) Buf!badembed uses alloc:
  list=limits.list(items,0,10) !_: fail badembed
  count=0
  for item in items:
-  count+=_size(item,"title",256)?+_size(item,"description",4096)?
-  if author=json.obj_get(item,"author"): count+=_size(author,"name",256,true)?
-  if footer=json.obj_get(item,"footer"): count+=_size(footer,"text",2048,true)?
+  title,description=json.obj_get_pair(item,"title","description") else badembed
+  count+=_size(title,256)?+_size(description,4096)?
+  if author=json.obj_get(item,"author"): count+=_size(json.obj_get(author,"name")??"",256,true)?
+  if footer=json.obj_get(item,"footer"): count+=_size(json.obj_get(footer,"text")??"",2048,true)?
   if fields=json.obj_get(item,"fields"):
    n=json.arr_len(fields) else badembed
    n<=25 else badembed
    it=json.arr_iter(fields)
    while part=it.next():
-    count+=_size(part,"name",256,true)?+_size(part,"value",1024,true)?
+    name,value=json.obj_get_pair(part,"name","value") else badembed
+    count+=_size(name,256,true)?+_size(value,1024,true)?
   count<=6000 else badembed
  list
 

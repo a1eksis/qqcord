@@ -147,9 +147,11 @@ _limits(obj *Obj,min,max,cap uint)!badcomponent uses alloc:
 _choices(obj *Obj,items const []str,lo,hi uint)!badcomponent uses alloc:
  _list(obj,"options",items,lo,hi)?
  seen=owned_set.new()
+ escaped Buf
  for item in items:
-  fields.text(item,"label",1,100) else badcomponent
-  value=json.obj_get_str(item,"value") else badcomponent
+  label,raw=json.obj_get_pair(item,"label","value") else badcomponent
+  fields.text(label,1,100) else badcomponent
+  value=fields.string(raw,&escaped) else badcomponent
   fields.fits(value,1,100)&&seen.add(value) else badcomponent
 
 /// Static string or auto-populated user, role, mentionable and channel menus.
@@ -360,7 +362,8 @@ _Layout.visit(raw str) bool uses alloc:
  if mode==_MODAL&&json.obj_get(raw,"disabled")!=none: return false
  match kind:
   TEXT_DISPLAY:
-   content=json.obj_get_str(raw,"content") else return false
+   escaped Buf
+   content=fields.string(json.obj_get(raw,"content")??"",&escaped) else return false
    n=fields.length(content,4000-chars) else return false
    if n==0: return false
    chars+=n
@@ -370,8 +373,8 @@ _Layout.visit(raw str) bool uses alloc:
     accessory=json.obj_get(raw,"accessory") else return false
     if !(fields.kind(accessory) in BUTTON,THUMBNAIL,OVERFLOW_MENU)||!visit(accessory): return false
   LABEL:
-   child=json.obj_get(raw,"component") else return false
-   if !fields.text(raw,"label",1,45)||!_input(fields.kind(child))||!visit(child): return false
+   label,child=json.obj_get_pair(raw,"label","component") else return false
+   if !fields.text(label,1,45)||!_input(fields.kind(child))||!visit(child): return false
   COLLAPSIBLE|OVERFLOW_MENU:
    groups=json.obj_get(raw,if kind==COLLAPSIBLE: "items" else: "groups") else return false
    if !fields.objects(groups,1,if kind==COLLAPSIBLE: 10 else: 8): return false
@@ -434,6 +437,9 @@ test "all select kinds and single-select row restriction":
   body=message([control.finish()])?
   assert(json.obj_get(body,"flags")=="32768")
  view=picker.finish()
+ for invalid in [r#"{"label":"\u0042","value":"\u0061"}"#,r#"{"label":"B"}"#,r#"{"label":1,"value":"b"}"#]:
+  _=select(STRING_SELECT,"choice",[a.finish(),invalid]) !badcomponent: continue
+  assert(false)
  _=row([view,view]) !badcomponent: return
  assert(false)
 

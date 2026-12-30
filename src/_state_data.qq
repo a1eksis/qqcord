@@ -1,11 +1,12 @@
 /// JSON cache primitives. Gateway updates can omit fields and can explicitly clear them.
+import _fields as fields
 import _wire as wire
+import snowflake
 import std/json
+import std/json_pull
 import std/opt
 import std/owned_map: OwnedStrMap
 import std/str
-
-import _fields as fields
 
 // GUILD_CREATE can contain tens of thousands of members. Split the arrays once.
 pkg struct Snapshot:
@@ -164,24 +165,26 @@ pkg set(map *OwnedStrMap<Row>,key,value str) bool!badevent uses alloc:
  if row.raw!=value: replace_raw(row,merge(row.raw,value)?)
  false
 
-// Array iterators already validated each row, so stop at the first matching key.
-_first(entry,key str) ?str uses alloc:
- it=json.obj_iter(entry)
+// The array iterator validates the row. Stop at the ID without scanning the rest of the user again.
+_seek(p *json_pull.Pull,key str) bool uses alloc:
+ if !p.enter_object(): return false
  escaped Buf
- while pair=it.next():
-  if fields.name(pair.0,&escaped)==key: return pair.1
- none
+ while name=p.next_key():
+  if fields.name(name,&escaped)==key: return true
+  if !p.skip_val(): return false
+ false
 
-_row_id(entry str,voice bool=false) ?str uses alloc:
- if voice: return wire.id(_first(entry,"user_id")?)
- user=_first(entry,"user")?
- wire.id(_first(user,"id")?)
+_row_id(p json_pull.Pull,voice bool=false) ?str uses alloc:
+ if !voice&&!_seek(&p,"user"): return none
+ if !_seek(&p,if voice: "user_id" else: "id"): return none
+ id=p.parse_raw_str()?
+ if snowflake.valid(id): id else: none
 
 pkg load(map *OwnedStrMap<Row>,arr str,voice bool=false)!badevent uses alloc:
  if arr=="": return
  it=json.arr_iter(arr)
  while entry=it.next():
-  id=_row_id(entry,voice) else badevent
+  id=_row_id(json_pull.pull(entry),voice) else badevent
   map.set(id,.{str.buf_from(entry)})
  it.ok() else badevent
 
@@ -190,7 +193,7 @@ pkg chunk(arr str) Vec<(str,str)>!badevent uses alloc:
  if arr=="": return rows
  it=json.arr_iter(arr)
  while entry=it.next():
-  id=_row_id(entry) else badevent
+  id=_row_id(json_pull.pull(entry)) else badevent
   rows.push((id,entry))
  it.ok() else badevent
  rows
@@ -211,8 +214,9 @@ test "member rows use the first decoded keys and reject invalid suffixes":
  voices OwnedStrMap<Row>
  load(&voices,"[{\"mute\":true,\"user_\\u0069d\":\"7\"}]",true)?
  assert(voices.has("7"))
- _=chunk("[{\"user\":{\"id\":\"7\"},bad}]") !badevent: return
- assert(false)
+ for bad in [r#"[{"user":{"id":"7"},bad}]"#,r#"[{"user":{"id":7}}]"#,r#"[{"user":{"id":"01"}}]"#]:
+  _=chunk(bad) !badevent: continue
+  assert(false)
 
 test "a failed merge leaves the row intact and a full update can reuse its buffer":
  rows OwnedStrMap<Row>

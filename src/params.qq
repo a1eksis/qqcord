@@ -1,7 +1,6 @@
 /// Encode sparse Discord objects and query strings directly from QQ records.
 import _fields as fields
 import std/json
-import std/opt
 import std/serde
 import std/str
 import std/url
@@ -21,7 +20,7 @@ _text<T>(value const *T) str!badjson:
 
 _write<T>(out *Buf,value const *T)!badjson uses alloc:
  if T.kind=="opt":
-  if x=opt.as_ref(value): _write(out,x)?
+  if x=*value: _write(out,&x)?
   else: out.push("null")
  elif T.type_id==Buf.type_id||T.kind=="str":
   json.push_str(out,_text(value)?)
@@ -60,7 +59,7 @@ body<T>(value T) Buf!badjson uses alloc:
 
 _pair<T>(pairs *url.Query,name str,value const *T) uses alloc:
  if T.kind=="opt":
-  if x=opt.as_ref(value): _pair(pairs,name,x)
+  if x=*value: _pair(pairs,name,&x)
  elif T.kind in "array","slice":
   for i..(*value).len: _pair(pairs,name,&(*value)[i])
  elif T.type_id==Buf.type_id: pairs.add(name,value.as_str())

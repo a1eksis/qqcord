@@ -76,8 +76,9 @@ test "field lengths count Unicode and reject malformed UTF-8":
  assert(objects("[ {} ]",1,1)&&!objects("[{},{}]",1,1))
  assert(!objects("[1]",0,1)&&!objects("[{}] x",0,1)&&!objects("[]",1,2))
 
-pkg text(raw,key str,lo,hi uint) bool uses alloc:
- value=json.obj_get_str(raw,key) else return false
+pkg text(raw str,lo,hi uint) bool uses alloc:
+ escaped Buf
+ value=string(raw,&escaped) else return false
  fits(value,lo,hi)
 
 // The iterator already checked JSON syntax. Borrow unescaped strings in place.

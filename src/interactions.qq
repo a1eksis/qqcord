@@ -239,9 +239,10 @@ _payload(kind uint,data str,validated bool=false) bool uses alloc:
   reason=json.obj_get(data,"ineligible_reason") ??"null"
   if !(reason in "null","0","1","2"): return false
   description=json.obj_get(data,"ineligible_reason_description") ??"null"
-  return description=="null"||fields.text(data,"ineligible_reason_description",0,255)
+  return description=="null"||fields.text(description,0,255)
  if kind==MODAL:
-  if !fields.text(data,"custom_id",1,100)||!fields.text(data,"title",1,45): return false
+  custom_id,title=json.obj_get_pair(data,"custom_id","title") else return false
+  if !fields.text(custom_id,1,100)||!fields.text(title,1,45): return false
   items=json.obj_get(data,"components") else return false
   return components.valid_modal(items)
  false
