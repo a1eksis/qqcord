@@ -17,6 +17,12 @@ Gateway workers publish the number of bytes released by the handler queue. The s
 
 [Earlier runs](https://github.com/a1eksis/qqcord/blob/v0.1.0/docs/performance.md) include eight shards, guild removal and burst traffic.
 
+## Reading member IDs
+
+The [cache](../src/_state_data.qq) validates each row with the array iterator. QQ 0.8.24’s `json_pull` lets it stop at the first user ID without scanning the rest of the nested user object again.
+
+In six paired native release runs of `build/state members 1000000` on the same Mac, the median fell from 298 to 274 ns per member. Both versions used QQ 0.8.24 and the same [benchmark](../bench/state.qq). Only the ID reader changed. Peak RSS stayed near 279 MB. With the user object and ID last in a separate 300,000-member replay, the median fell from 335 to 308 ns per member.
+
 ## Refreshing a million members
 
 The [member refresh](../bench/state.qq) seeds a million members and then applies a full update to each. Changing `mute` from `false` to `true` lets the new record fit in the original buffer. The benchmark checks every member after timing. It builds batches of 1,000 events outside the timer.

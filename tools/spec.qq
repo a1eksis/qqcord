@@ -201,15 +201,19 @@ run(raw,action,name str) uses io alloc:
  shapes=schemas(raw)
  if action=="show":
   if shape=shapes.get(name):
-   puts(_compact(shape))
+   schema=_compact(shape)
+   puts(schema)
    return
  ops=operations(raw)
  _extra(&ops)
  match action:
-  "list": puts(_list(ops,&shapes))
+  "list":
+   index=_list(ops,&shapes)
+   puts(index)
   "show":
    for op in ops if op.name==name:
-    puts(_contract(raw,op))
+    contract=_contract(raw,op)
+    puts(contract)
     return
    require(false,f"Unknown operation or schema '{name}'. Use list.")
   _: _generate(ops,&shapes,action=="write")

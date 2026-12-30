@@ -184,7 +184,8 @@ test "signed verification uses the exact body, Unix seconds and symmetric skew l
  assert(!signer.verify(_SIG,stamp,"{\"type\":1}",_NOW))
  for invalid in ["-1","18446744073709551615","1700000001"]: assert(!signer.verify(_SIG,invalid,_PING,_NOW))
  assert(!signer.verify("ab",stamp,_PING,_NOW))
- assert(!signer.verify(str.repeat("x",128),stamp,_PING,_NOW))
+ invalid_hex=str.repeat("x",128)
+ assert(!signer.verify(invalid_hex,stamp,_PING,_NOW))
  for invalid in ["","xyz","000000000000000000000000000000000000000000000000000000000000000z"]:
   _=key(invalid) !badkey: continue
   assert(false)

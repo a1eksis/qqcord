@@ -5,7 +5,7 @@
 ## Run the example
 
 1. Install the app in a test guild with the `applications.commands` scope. Copy its **Public Key** from the [Developer Portal](https://discord.com/developers/applications). Keep the bot token in your secret manager.
-2. Build with QQ 0.8.23 from the repository root. Start the server with `DISCORD_PUBLIC_KEY` set to those 64 hexadecimal digits.
+2. Build with QQ 0.8.24 from the repository root. Start the server with `DISCORD_PUBLIC_KEY` set to those 64 hexadecimal digits.
 
 ```sh
 qq build -t native --release -o bot examples/app.qq

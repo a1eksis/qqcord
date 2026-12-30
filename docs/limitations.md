@@ -1,6 +1,12 @@
 # QQ upgrade checklist
 
-qqcord v0.4.0 requires [QQ 0.8.23](https://github.com/qq-core/qq/releases/tag/v0.8.23). Use the compiler and standard library from the same SDK. For [QQ 0.8.21](https://github.com/qq-core/qq/releases/tag/v0.8.21), use [qqcord v0.3.2](https://github.com/a1eksis/qqcord/releases/tag/v0.3.2). See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
+Use the compiler and standard library from the same [QQ release](https://github.com/qq-core/qq/releases). See [API coverage](coverage.md) for Discord-specific limits and [testing](testing.md) for the checks.
+
+| QQ SDK | qqcord |
+| --- | --- |
+| 0.8.24 | [v0.4.1](https://github.com/a1eksis/qqcord/releases/tag/v0.4.1) |
+| 0.8.23 | [v0.4.0](https://github.com/a1eksis/qqcord/releases/tag/v0.4.0) |
+| 0.8.21 | [v0.3.2](https://github.com/a1eksis/qqcord/releases/tag/v0.3.2) |
 
 ## 1. Native UDP
 
@@ -24,13 +30,15 @@ Adopt explicit discriminants when QQ supports assigned numeric values, checked i
 
 [Voice](../src/voice.qq) and [join events](../src/_voice_join.qq) use `std/json_view.read` with duplicate checks. The SDK requires a record of `Field` members. [The field reader](../src/_fields.qq) serves callers that need borrowed raw strings, including a `kind` alias for Discord’s `type`.
 
-[Request records](../src/params.qq) omit absent optionals at every level. With `? ?T` an explicit null clears a field in a JSON body. Both absent and null query parameters are skipped. Nullable records can own text. [Request arrays](rest.md#optional-parameters) also accept owned values. The writer borrows fields with `f.ptr` and `opt.as_ref` for the duration of a call.
+[Request records](../src/params.qq) omit absent optionals at every level. With `? ?T` an explicit null clears a field in a JSON body. Both absent and null query parameters are skipped. Nullable records can own text. [Request arrays](rest.md#optional-parameters) also accept owned values. The writer borrows fields with `f.ptr`. In QQ 0.8.24, `if x=*value` borrows the payload of a read-only optional.
 
-The newer [sparse writer](https://github.com/qq-core/qq/blob/ef97caab13e83a3ba747c768dc1f6cce0591911c/std/serde_view.qq#L97-L115) takes a record root and per-record aliases. qqcord also accepts top-level arrays and applies the same Discord field names throughout a request. Keep those cases working without allocating an alias list on every call.
+The [cache](../src/_state_data.qq) uses `std/json_pull` to read member and voice IDs. The outer array iterator validates each complete row before the reader stops at the ID. Gateway envelopes still use byte offsets so their buffers can move between workers.
+
+The [SDK’s sparse writer](https://github.com/qq-core/qq/blob/v0.8.24/std/serde_view.qq#L100-L125) takes a record root and per-record aliases. qqcord also accepts top-level arrays and applies the same Discord field names throughout a request. Keep those cases working without allocating an alias list on every call.
 
 ## 6. Unicode properties
 
-QQ 0.8.23 exposes Unicode 17 categories and case mapping. [Command names](https://docs.discord.com/developers/interactions/application-commands#application-command-naming) also need Thai and Devanagari script properties. The [generated ranges](../src/_command_chars.qq) use Unicode 18.
+QQ 0.8.24 exposes Unicode 17 categories and case mapping. [Command names](https://docs.discord.com/developers/interactions/application-commands#application-command-naming) also need Thai and Devanagari script properties. The [generated ranges](../src/_command_chars.qq) use Unicode 18.
 
 When the SDK has matching data and script lookup, compare every Unicode scalar with [the pinned generator](../tools/names.qq). Include Thai and Devanagari signs, uncased letters and characters outside the BMP before retiring the table and its license notice.
 
@@ -40,7 +48,7 @@ When the SDK has matching data and script lookup, compare every Unicode scalar w
 
 ## 8. Line and branch coverage
 
-The [native coverage check](testing.md#native-coverage) reads QQ’s LCOV output and checks named source declarations. QQ separately tracks specialized functions and tagged error sites, including catches and propagation. LCOV line hits cover only lines with measured sites. Complete line and branch coverage remain unmeasured.
+**Branch tracking arrived in QQ 0.8.24.** The [native coverage check](testing.md#native-coverage) reads QQ’s LCOV output and checks named declarations. QQ reports branch outcomes, statements and match arms separately. A hit on a function leaves its other paths untested.
 
 ## 9. Nonblocking TLS and cancellation
 
@@ -58,7 +66,7 @@ The [reader](../src/_gateway_ws.qq) uses `std/ws_session.Event.take_payload()` t
 
 ## 12. System certificate verification on macOS
 
-**[Stdout interference](https://github.com/qq-core/qq/issues/48) resolved in 0.8.21.** The [macOS verifier](https://github.com/qq-core/qq/blob/v0.8.23/std/_tls_trust.qq) captures the output of `/usr/bin/security verify-cert`. The [reference tools](../tools/common.qq) now use the default trust settings and still check the expected SHA-256 digests.
+**[Stdout interference](https://github.com/qq-core/qq/issues/48) resolved in 0.8.21.** The [macOS verifier](https://github.com/qq-core/qq/blob/v0.8.24/std/_tls_trust.qq) captures the output of `/usr/bin/security verify-cert`. The [reference tools](../tools/common.qq) now use the default trust settings and still check the expected SHA-256 digests.
 
 An in-process binding to Apple’s [server policy](https://developer.apple.com/documentation/security/secpolicycreatessl%28_%3A_%3A%29) and [SecTrust evaluation](https://developer.apple.com/documentation/security/sectrustevaluatewitherror%28_%3A_%3A%29) could avoid launching a process. Preserve Keychain settings, hostname checks, network fetch policy and explicit CA bundles. Check timeouts, resource cleanup and clean JSON output on both success and failure.
 
@@ -78,8 +86,8 @@ The [CDN decoder](cdn.md) now uses `std/png.decode_limited` for all supported im
 
 ## 16. Temporary buffers borrowed as strings
 
-QQ 0.8.23 passed the [original reproducer](https://github.com/qq-core/qq/issues/52) with zero leaked bytes on macOS using the native and direct ARM64 backends. The issue remains open for other ways of borrowing a temporary `Buf` as `str`. [Voice events](../src/_voice_media.qq) borrow ordinary IDs from the JSON payload and keep escaped IDs in a local buffer until conversion finishes.
+**[QQ issue 52](https://github.com/qq-core/qq/issues/52) is closed.** The original reproducer showed zero leaked bytes with QQ 0.8.24 on macOS using the native and direct ARM64 backends. [Voice events](../src/_voice_media.qq) borrow ordinary IDs from the JSON payload and keep escaped IDs in a local buffer until conversion finishes.
 
 ## 17. Repeated HTTP headers
 
-[Interaction requests](../src/server.qq) use `Req.raw_header_at` to reject duplicate signature headers. QQ 0.8.23 has no equivalent on `Resp`. When [decompressing REST responses](../src/rest.qq), qqcord reads the parsed offsets to preserve repeated headers in wire order. Switch to the response accessor when it ships and keep the repeated-header check.
+[Interaction requests](../src/server.qq) use `Req.raw_header_at` to reject duplicate signature headers. QQ 0.8.24 adds `Resp.raw_header_at`. When [decompressing REST responses](../src/rest.qq), qqcord now uses this accessor to keep repeated headers in wire order.

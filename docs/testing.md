@@ -1,6 +1,6 @@
 # Verification
 
-From a clean checkout with [qq 0.8.23](https://github.com/qq-core/qq/releases/tag/v0.8.23) and Git on PATH, run
+From a clean checkout with [qq 0.8.24](https://github.com/qq-core/qq/releases/tag/v0.8.24) and Git on PATH, run
 
 ```sh
 qq run -t native tools/check.qq
@@ -30,7 +30,16 @@ The tools and tests are written in QQ. The runner uses Git for the pinned reposi
 
 `qq run -t native tools/check.qq -- coverage` requires a hit for every named function under `src/` except `main`. One exercised specialization covers its generic declaration. The [check](../tools/coverage.qq) matches QQ’s LCOV function records to source locations from `qq s`. The [voice driver](voice.md#check-locally) has its own check.
 
-For a breakdown, run `qq test -t native --coverage --json src tests` and read `coverage.by_kind` and `coverage.uncovered`. QQ counts concrete specializations, closures and helper functions in the selected files. It also tracks where each error tag is raised, caught or propagated. A single `?` can account for several tags. These totals have a different denominator from the declaration check.
+To find missing paths in the same suite, run
+
+```sh
+mkdir -p build
+qq test -t native --coverage --json --lcov build/coverage.info src tests > build/coverage.json
+```
+
+In `build/coverage.json`, `coverage.by_kind` separates functions, statements, branches, error tags, match arms and generic instantiations. Read `coverage.uncovered` for the file, line and missed outcome. The LCOV file includes line and branch hits.
+
+These totals include closures and live test entry points in the selected files. A single `?` can propagate several error tags. The declaration check uses a smaller denominator and reaching every declaration still leaves untested paths.
 
 ## Update an application
 
